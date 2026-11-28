@@ -58,9 +58,9 @@ Private Declare Function SetEnvironmentVariable Lib "kernel32" Alias "SetEnviron
 
 Private WithEvents m_oSocket    As cTlsSocket
 Attribute m_oSocket.VB_VarHelpID = -1
-Private m_dblLimit              As Long
+Private m_dblLimit              As Double
 Private m_cEvents               As Collection
-Private m_dblCurSize            As Long
+Private m_dblCurSize            As Double
 Private m_dblStartTime          As Double
 Private m_pTimer                As IUnknown
 Private m_bInSet                As Boolean
@@ -89,10 +89,18 @@ Public Function Init(oSocket As cTlsSocket, ByVal LimitInBytes As Long) As Boole
     Const FUNC_NAME     As String = "Init"
     
     On Error GoTo EH
+    If oSocket Is Nothing Or LimitInBytes <= 0 Then
+        Exit Function
+    End If
     Set m_oSocket = oSocket
     m_dblLimit = LimitInBytes
+    m_dblCurSize = 0
+    m_bInSet = False
+    Set m_pTimer = Nothing
     Set m_cEvents = New Collection
     m_dblStartTime = TimerEx
+    '--- success
+    Init = True
     Exit Function
 EH:
     PrintError FUNC_NAME
@@ -101,36 +109,51 @@ End Function
 Public Function TimerProc() As Long
 Attribute TimerProc.VB_MemberFlags = "40"
     Const FUNC_NAME     As String = "TimerProc"
+    Dim eEvent          As UcsAsyncSocketEventMaskEnum
     
     On Error GoTo EH
     m_bInSet = True
+    Set m_pTimer = Nothing
     Do While m_cEvents.Count > 0
-        m_oSocket.PostEvent m_cEvents.Item(1), Immediate:=True
+        eEvent = m_cEvents.Item(1)
         m_cEvents.Remove 1
+        If Not m_oSocket Is Nothing Then
+            m_oSocket.PostEvent eEvent, Immediate:=True
+        End If
     Loop
+QH:
     m_bInSet = False
     Exit Function
 EH:
     PrintError FUNC_NAME
+    Resume QH
 End Function
 
 '= private ===============================================================
 
 Private Function pvCalcWaitTime(ByVal dblSize As Double, ByVal dblLimit As Double, ByVal dblElapsed As Double) As Long
     Const FUNC_NAME     As String = "pvCalcWaitTime"
-    Dim lMinimum        As Long
-    Dim lActual         As Long
+    Const MAX_WAIT_MS   As Double = 2147483647#
+    Dim dblMinimum      As Double
+    Dim dblActual       As Double
+    Dim dblDiff         As Double
     
     On Error GoTo EH
-    lMinimum = 1000 * dblSize / dblLimit
-    lActual = 1000 * dblElapsed
-    If lActual < lMinimum Then
-        pvCalcWaitTime = lMinimum - lActual
+    If dblLimit <= 0 Then
+        Exit Function
+    End If
+    dblMinimum = 1000# * dblSize / dblLimit
+    dblActual = 1000# * dblElapsed
+    If dblActual < dblMinimum Then
+        dblDiff = dblMinimum - dblActual
+        If dblDiff > MAX_WAIT_MS Then
+            dblDiff = MAX_WAIT_MS
+        End If
+        pvCalcWaitTime = CLng(dblDiff)
     End If
     Exit Function
 EH:
     PrintError FUNC_NAME
-    Resume Next
 End Function
 
 Private Property Get TimerEx() As Double
@@ -278,7 +301,9 @@ Private Sub m_oSocket_BeforeNotify(ByVal EventMask As UcsAsyncSocketEventMaskEnu
     If lDelay > 0 Or m_cEvents.Count > 0 Then
         m_cEvents.Add EventMask
         Cancel = True
-        Set m_pTimer = InitFireOnceTimerThunk(Me, pvAddressOfTimerProc.TimerProc(), Delay:=lDelay)
+        If lDelay > 0 Or m_pTimer Is Nothing Then
+            Set m_pTimer = InitFireOnceTimerThunk(Me, pvAddressOfTimerProc.TimerProc(), Delay:=lDelay)
+        End If
     End If
     Exit Sub
 EH:
@@ -290,5 +315,6 @@ End Sub
 '=========================================================================
 
 Private Sub Class_Terminate()
+    Set m_pTimer = Nothing
     Set m_oSocket = Nothing
 End Sub
