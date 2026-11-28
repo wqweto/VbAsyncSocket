@@ -1338,7 +1338,7 @@ Public Function SyncReceiveText( _
                 lPos = pvWriteArray(baBuffer, lPos, baRecv)
             End If
             SyncReceiveText = m_oSocket.FromTextArray(baBuffer, CodePage)
-            If Len(SyncReceiveText) >= NeedLen Then
+            If Len(SyncReceiveText) >= IIf(NeedLen > 0, NeedLen, 1) Then
                 Exit Do
             ElseIf TlsIsClosed(m_uCtx) Then
                 GoTo QH
@@ -1394,7 +1394,7 @@ Public Function SyncReceiveArray( _
                 End If
                 lPos = pvWriteArray(Buffer, lPos, baRecv)
             End If
-            If UBound(Buffer) >= NeedLen Then
+            If pvArraySize(Buffer) >= IIf(NeedLen > 0, NeedLen, 1) Then
                 Exit Do
             ElseIf TlsIsClosed(m_uCtx) Then
                 GoTo QH
