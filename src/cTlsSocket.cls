@@ -438,6 +438,7 @@ Private m_bIsServer             As Boolean
 Private m_sRemoteHostName       As String
 Private m_eLocalFeatures        As UcsTlsLocalFeaturesEnum
 Private m_uCtx                  As UcsTlsContext
+Private m_oValidatedCerts       As Collection
 Private m_hRootStore            As Long
 Private m_oRootCa               As cTlsSocket
 Private m_sAlpnProtocols        As String
@@ -1478,7 +1479,6 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
     Dim baRecv()        As Byte
     Dim bResult         As Boolean
     Dim lPrevSize       As Long
-    Dim sError          As String
     
     On Error GoTo EH
     bResult = True
@@ -1508,20 +1508,8 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
             If Not TlsIsReady(m_uCtx) Or Not bResult Then
                 GoTo QH
             End If
-            If Not m_bIsServer Then
-                If (LocalFeatures And ucsTlsIgnoreServerCertificateErrors) <> 0 Then
-                    #If ImplUseDebugLog Then
-                        DebugLog MODULE_NAME, FUNC_NAME, "Will skip server certificate checks for " & RemoteHostName
-                    #End If
-                ElseIf RemoteCertificates Is Nothing Then
-                    pvSetLastError vbObjectError, MODULE_NAME & "." & FUNC_NAME, ERR_NO_CERTIFICATE
-                    pvFireOnError vbObjectError, ucsSfdRead
-                    GoTo QH
-                ElseIf Not pvPkiCertValidate(RemoteHostName, RemoteCertificates, RemoteCertStatuses, frRootStore, sError) Then
-                    pvSetLastError vbObjectError, MODULE_NAME & ".pvPkiCertValidate", sError
-                    pvFireOnError vbObjectError, ucsSfdRead
-                    GoTo QH
-                End If
+            If Not pvValidateRemoteCertificate() Then
+                GoTo QH
             End If
             If pvFireBeforeNotify(ucsSfdConnect) Then
                 pvFireOnConnect
@@ -1543,6 +1531,13 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
         If Not bResult Then
             Exit Do
         End If
+        If TlsIsReady(m_uCtx) And Not m_bIsServer Then
+            If Not RemoteCertificates Is m_oValidatedCerts Then
+                If Not pvValidateRemoteCertificate() Then
+                    GoTo QH
+                End If
+            End If
+        End If
     Loop While Flush And pvArraySize(baRecv) > 0
     If m_lRecvPos > lPrevSize Then
         If pvFireBeforeNotify(ucsSfdRead) Then
@@ -1561,6 +1556,41 @@ QH:
 EH:
     PrintError FUNC_NAME
     Resume QH
+End Function
+
+Private Function pvValidateRemoteCertificate() As Boolean
+    Const FUNC_NAME     As String = "pvValidateRemoteCertificate"
+    Dim sError          As String
+    
+    If m_bIsServer Then
+        pvValidateRemoteCertificate = True
+        Exit Function
+    End If
+    If (LocalFeatures And ucsTlsIgnoreServerCertificateErrors) <> 0 Then
+        #If ImplUseDebugLog Then
+            DebugLog MODULE_NAME, FUNC_NAME, "Will skip server certificate checks for " & RemoteHostName
+        #End If
+        Set m_oValidatedCerts = RemoteCertificates
+        pvValidateRemoteCertificate = True
+        Exit Function
+    End If
+    If RemoteCertificates Is Nothing Then
+        sError = ERR_NO_CERTIFICATE
+    ElseIf Not pvPkiCertValidate(RemoteHostName, RemoteCertificates, RemoteCertStatuses, frRootStore, sError) Then
+        '--- sError set by pvPkiCertValidate
+    Else
+        Set m_oValidatedCerts = RemoteCertificates
+        pvValidateRemoteCertificate = True
+        Exit Function
+    End If
+    TlsTerminate m_uCtx
+    Set m_oValidatedCerts = Nothing
+    Erase m_baRecvBuffer
+    m_lRecvPos = 0
+    pvResetSendBuffer
+    m_oSocket.Close_
+    pvSetLastError vbObjectError, MODULE_NAME & "." & FUNC_NAME, sError
+    pvFireOnError vbObjectError, ucsSfdRead
 End Function
 
 Private Function pvHandleSend() As Boolean
