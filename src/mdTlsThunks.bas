@@ -4726,6 +4726,7 @@ Private Sub pvTlsSignatureSign(baRetVal() As Byte, cCerts As Collection, cPrivKe
     Dim lHashSize       As Long
     Dim baEnc()         As Byte
     Dim baVerifyHash()  As Byte
+    Dim baTemp()        As Byte
     Dim sHashAlg        As String
     Dim uPadInfo        As BCRYPT_PSS_PADDING_INFO
     Dim lPadPtr         As Long
@@ -4843,8 +4844,14 @@ Private Sub pvTlsSignatureSign(baRetVal() As Byte, cCerts As Collection, cPrivKe
                 GoTo QH
             End If
             If uKeyInfo.AlgoObjId = szOID_ECC_CURVE_P256 Then
+                baTemp = baVerifyHash
+                pvArrayAllocate baVerifyHash, LNG_SECP256R1_KEYSZ, FUNC_NAME & ".baVerifyHash"
+                Call CopyMemory(baVerifyHash(LNG_SECP256R1_KEYSZ - (UBound(baTemp) + 1)), baTemp(0), UBound(baTemp) + 1)
                 GoTo Secp256r1Sign
             ElseIf uKeyInfo.AlgoObjId = szOID_ECC_CURVE_P384 Then
+                baTemp = baVerifyHash
+                pvArrayAllocate baVerifyHash, LNG_SECP384R1_KEYSZ, FUNC_NAME & ".baVerifyHash"
+                Call CopyMemory(baVerifyHash(LNG_SECP384R1_KEYSZ - (UBound(baTemp) + 1)), baTemp(0), UBound(baTemp) + 1)
                 GoTo Secp384r1Sign
             End If
         Case TLS_SIGNATURE_ECDSA_SECP256R1_SHA256
@@ -6392,6 +6399,9 @@ Private Function pvCryptoEcdsaSecp256r1Sign(baRetVal() As Byte, baPrivKey() As B
     Dim baRandom()      As Byte
     Dim lIdx            As Long
     
+    If pvArraySize(baPrivKey) <> LNG_SECP256R1_KEYSZ Or pvArraySize(baHash) < LNG_SECP256R1_KEYSZ Then
+        GoTo QH
+    End If
     pvArrayAllocate baRandom, LNG_SECP256R1_KEYSZ, FUNC_NAME & ".baRandom"
     pvArrayAllocate baRetVal, 2 * LNG_SECP256R1_KEYSZ, FUNC_NAME & ".baRetVal"
     For lIdx = 1 To MAX_RETRIES
@@ -6410,6 +6420,9 @@ QH:
 End Function
 
 Private Function pvCryptoEcdsaSecp256r1Verify(baPublic() As Byte, baHash() As Byte, baSignature() As Byte) As Boolean
+    If pvArraySize(baPublic) < LNG_SECP256R1_KEYSZ + 1 Or pvArraySize(baHash) < LNG_SECP256R1_KEYSZ Or pvArraySize(baSignature) <> 2 * LNG_SECP256R1_KEYSZ Then
+        Exit Function
+    End If
     Debug.Assert pvPatchTrampoline(AddressOf pvCallSecpVerify)
     pvCryptoEcdsaSecp256r1Verify = (pvCallSecpVerify(m_uData.Pfn(ucsPfnSecp256r1Verify), baPublic(0), baHash(0), baSignature(0)) <> 0)
 End Function
@@ -6470,6 +6483,9 @@ Private Function pvCryptoEcdsaSecp384r1Sign(baRetVal() As Byte, baPrivKey() As B
     Dim baRandom()      As Byte
     Dim lIdx            As Long
     
+    If pvArraySize(baPrivKey) <> LNG_SECP384R1_KEYSZ Or pvArraySize(baHash) < LNG_SECP384R1_KEYSZ Then
+        GoTo QH
+    End If
     pvArrayAllocate baRandom, LNG_SECP384R1_KEYSZ, FUNC_NAME & ".baRandom"
     pvArrayAllocate baRetVal, 2 * LNG_SECP384R1_KEYSZ, FUNC_NAME & ".baRetVal"
     For lIdx = 1 To MAX_RETRIES
@@ -6488,6 +6504,9 @@ QH:
 End Function
 
 Private Function pvCryptoEcdsaSecp384r1Verify(baPublic() As Byte, baHash() As Byte, baSignature() As Byte) As Boolean
+    If pvArraySize(baPublic) < LNG_SECP384R1_KEYSZ + 1 Or pvArraySize(baHash) < LNG_SECP384R1_KEYSZ Or pvArraySize(baSignature) <> 2 * LNG_SECP384R1_KEYSZ Then
+        Exit Function
+    End If
     Debug.Assert pvPatchTrampoline(AddressOf pvCallSecpVerify)
     pvCryptoEcdsaSecp384r1Verify = (pvCallSecpVerify(m_uData.Pfn(ucsPfnSecp384r1Verify), baPublic(0), baHash(0), baSignature(0)) <> 0)
 End Function
