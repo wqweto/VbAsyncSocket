@@ -1718,38 +1718,49 @@ Public Function SyncWaitForEvent( _
     dblTimerEx = TimerEx
     bPeek = True
     Do
-        If PeekMessage(uMsg, hWnd, WM_SOCKET_NOTIFY + m_lIndex, WM_SOCKET_NOTIFY + m_lIndex, PM_REMOVE) <> 0 Then
-            If uMsg.wParam <> INVALID_SOCKET And uMsg.lParam <> 0 Then
-                If uMsg.wParam = m_hSocket Then
-                    If (uMsg.lParam \ &H10000) <> 0 Then
-                        m_lPendingErrorParam = uMsg.lParam
-                        m_lLastError = uMsg.lParam \ &H10000
-                        Exit Do
+        If m_lIndex >= 0 Then
+            If PeekMessage(uMsg, hWnd, WM_SOCKET_NOTIFY + m_lIndex, WM_SOCKET_NOTIFY + m_lIndex, PM_REMOVE) <> 0 Then
+                If uMsg.wParam <> INVALID_SOCKET And uMsg.lParam <> 0 Then
+                    If uMsg.wParam = m_hSocket Then
+                        If (uMsg.lParam \ &H10000) <> 0 Then
+                            m_lPendingErrorParam = uMsg.lParam
+                            m_lLastError = uMsg.lParam \ &H10000
+                            Exit Do
+                        End If
+                        m_lPendingEvents = m_lPendingEvents Or (uMsg.lParam And &HFFFF&)
+                        If (uMsg.lParam And EventMask) <> 0 Then
+                            '--- success
+                            m_lLastError = 0
+                            SyncWaitForEvent = True
+                            Exit Do
+                        End If
+                        If (uMsg.lParam And ucsSfdClose) <> 0 Then
+                            m_lLastError = WSAENOTCONN
+                            Exit Do
+                        End If
                     End If
-                    m_lPendingEvents = m_lPendingEvents Or (uMsg.lParam And &HFFFF&)
-                    If (uMsg.lParam And EventMask) <> 0 Then
-                        '--- success
-                        m_lLastError = 0
-                        SyncWaitForEvent = True
-                        Exit Do
-                    End If
-                    If (uMsg.lParam And ucsSfdClose) <> 0 Then
-                        m_lLastError = WSAENOTCONN
-                        Exit Do
-                    End If
+                    bPeek = True
                 End If
-                bPeek = True
             End If
         End If
         If PeekMessage(uMsg, hWnd, WM_SOCKET_RESOLVE, WM_SOCKET_RESOLVE, PM_REMOVE) <> 0 Then
-            If uMsg.wParam = pvResolveHandle Then
+            If pvResolveHandle <> 0 And uMsg.wParam = pvResolveHandle Then
                 pvDoResolve uMsg.wParam, uMsg.lParam
+                If m_lLastError <> 0 And m_lLastError <> WSAEWOULDBLOCK Then
+                    Exit Do
+                End If
+                If m_hSocket = INVALID_SOCKET Then
+                    m_lLastError = WSAEINTR
+                    Exit Do
+                End If
                 If (EventMask And [_ucsSfdResolve]) <> 0 Then
                     '--- success
                     m_lLastError = 0
                     SyncWaitForEvent = True
                     Exit Do
                 End If
+            Else
+                Call DispatchMessage(uMsg)
             End If
             bPeek = True
         End If
@@ -1798,7 +1809,7 @@ Public Function SyncWaitForEvent( _
     End If
 QH:
     m_bBlocking = bBlocking
-    If m_lPendingEvents <> 0 Or m_lPendingErrorParam <> 0 Then
+    If (m_lPendingEvents <> 0 Or m_lPendingErrorParam <> 0) And hWnd <> 0 And m_lIndex >= 0 Then
         Call PostMessage(hWnd, WM_SOCKET_NOTIFY + m_lIndex, INVALID_SOCKET, 0)
     End If
     Exit Function
