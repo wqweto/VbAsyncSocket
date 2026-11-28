@@ -181,7 +181,7 @@ Private Declare Function GetVersion Lib "kernel32" () As Long
 Private Declare Function ArrPtr Lib "msvbvm60" Alias "VarPtr" (Ptr() As Any) As Long
 Private Declare Function vbaObjSetAddref Lib "msvbvm60" Alias "__vbaObjSetAddref" (oDest As Any, ByVal lSrcPtr As Long) As Long
 '--- advapi32
-Private Declare Function CryptAcquireContext Lib "advapi32" Alias "CryptAcquireContextA" (phProv As Long, pszContainer As Any, pszProvider As Any, ByVal dwProvType As Long, ByVal dwFlags As Long) As Long
+Private Declare Function CryptAcquireContext Lib "advapi32" Alias "CryptAcquireContextW" (phProv As Long, pszContainer As Any, pszProvider As Any, ByVal dwProvType As Long, ByVal dwFlags As Long) As Long
 Private Declare Function CryptReleaseContext Lib "advapi32" (ByVal hProv As Long, ByVal dwFlags As Long) As Long
 Private Declare Function CryptGenKey Lib "advapi32" (ByVal hProv As Long, ByVal AlgId As Long, ByVal dwFlags As Long, phKey As Long) As Long
 Private Declare Function CryptDestroyKey Lib "advapi32" (ByVal hKey As Long) As Long
@@ -260,7 +260,7 @@ Private Type CRYPT_ECC_PRIVATE_KEY_INFO
     dwVersion           As Long
     PrivateKey          As CRYPT_DATA_BLOB
     szCurveOid          As Long
-    PublicKey           As CRYPT_DATA_BLOB
+    PublicKey           As CRYPT_BIT_BLOB
 End Type
 
 Private Type CRYPT_KEY_PROV_INFO
@@ -530,6 +530,11 @@ End Property
 
 Public Property Set Socket(oValue As Object)
     Set m_oSocket = oValue
+    If TypeOf oValue Is cAsyncSocket Then
+        Set m_oAsyncSocket = oValue
+    Else
+        Set m_oAsyncSocket = Nothing
+    End If
 End Property
 
 Public Property Get SocketHandle() As Long
@@ -1246,6 +1251,7 @@ Public Function SyncConnect( _
         If Timeout = 0 Then
             Timeout = DEF_TIMEOUT
         End If
+        m_eRaisedEvent = 0
         If Not Connect(HostAddress, HostPort, UseTls:=UseTls, LocalFeatures:=LocalFeatures, RootCa:=RootCa, AlpnProtocols:=AlpnProtocols) Then
             GoTo QH
         End If
@@ -1340,7 +1346,7 @@ Public Function SyncReceiveText( _
             SyncReceiveText = m_oSocket.FromTextArray(baBuffer, CodePage)
             If Len(SyncReceiveText) >= IIf(NeedLen > 0, NeedLen, 1) Then
                 Exit Do
-            ElseIf TlsIsClosed(m_uCtx) Then
+            ElseIf TlsIsClosed(m_uCtx) Or TlsIsShutdown(m_uCtx) Then
                 GoTo QH
             End If
             If Timeout > 0 Then
@@ -1396,7 +1402,7 @@ Public Function SyncReceiveArray( _
             End If
             If pvArraySize(Buffer) >= IIf(NeedLen > 0, NeedLen, 1) Then
                 Exit Do
-            ElseIf TlsIsClosed(m_uCtx) Then
+            ElseIf TlsIsClosed(m_uCtx) Or TlsIsShutdown(m_uCtx) Then
                 GoTo QH
             End If
             If Timeout > 0 Then
@@ -1445,7 +1451,7 @@ QH:
     Exit Function
 EH:
     PrintError FUNC_NAME
-    Resume Next
+    Resume QH
 End Function
 
 Public Function SyncWaitForEvent( _
@@ -1464,10 +1470,10 @@ Public Function SyncWaitForEvent( _
         m_oSocket.SyncProcessMsgQueue
         Do
             If (m_eRaisedEvent And EventMask) <> 0 Then
-                m_eRaisedEvent = 0
+                m_eRaisedEvent = m_eRaisedEvent And Not EventMask
                 Exit Do
             End If
-            If TlsIsClosed(m_uCtx) Then
+            If TlsIsClosed(m_uCtx) Or TlsIsShutdown(m_uCtx) Then
                 m_oSocket.SetLastError WSAENOTCONN
                 GoTo QH
             End If
@@ -1496,7 +1502,7 @@ QH:
     Exit Function
 EH:
     PrintError FUNC_NAME
-    Resume Next
+    Resume QH
 End Function
 #End If
 
@@ -1643,6 +1649,9 @@ Private Function pvHandleSend() As Boolean
     
     On Error GoTo EH
     lBufferSize = m_oSocket.SockOpt(ucsSsoSendBuffer)
+    If lBufferSize <= 0 Then
+        lBufferSize = 65536
+    End If
     Do While m_lSendActual < m_lSendPos
         lBytes = IIf(m_lSendPos - m_lSendActual > lBufferSize, lBufferSize, m_lSendPos - m_lSendActual)
         lBytes = m_oSocket.Send(VarPtr(m_baSendBuffer(m_lSendActual)), lBytes)
@@ -1650,6 +1659,8 @@ Private Function pvHandleSend() As Boolean
             Exit Do
         ElseIf lBytes < 0 Then
             GoTo QH
+        ElseIf lBytes = 0 Then
+            Exit Do
         Else
             m_lSendActual = m_lSendActual + lBytes
         End If
@@ -1659,6 +1670,11 @@ Private Function pvHandleSend() As Boolean
             m_lSendActual = 0
             m_lSendPos = 0
             m_eRaisedEvent = m_eRaisedEvent Or ucsSfdWrite
+        Else
+            lBytes = m_lSendPos - m_lSendActual
+            Call CopyMemory(m_baSendBuffer(0), m_baSendBuffer(m_lSendActual), lBytes)
+            m_lSendPos = lBytes
+            m_lSendActual = 0
         End If
     End If
     '--- success
@@ -2136,6 +2152,7 @@ Public Function ImportSystemStoreCertificates(CertSubject As Variant, Optional B
     Dim cCerts          As Collection
     Dim cPrivKey        As Collection
     
+    On Error GoTo EH
     pvSetLastError
     If pvPkiSystemStoreImportCertificate(CertSubject, hWndOwner, cCerts, cPrivKey) Then
         Set LocalCertificates = cCerts
@@ -2147,6 +2164,11 @@ Public Function ImportSystemStoreCertificates(CertSubject As Variant, Optional B
             pvSetLastError vbObjectError, MODULE_NAME & "." & FUNC_NAME, ERR_NO_CERTIFICATE
         End If
     End If
+QH:
+    Exit Function
+EH:
+    PrintError FUNC_NAME
+    Resume QH
 End Function
 
 Public Function ImportPemCertificates(CertFile As String, Optional Password As String) As Boolean
@@ -2688,9 +2710,11 @@ Private Function pvPkiSystemStoreImportCertificate(ByVal SubjectOrIssuers As Var
                 GoTo QH
             End If
         End If
-        If pvPkiAppendCertChain(pCertContext, hCertStore, cCerts, cPrivKey) Then
-            '--- success
-            pvPkiSystemStoreImportCertificate = True
+        If pCertContext <> 0 Then
+            If pvPkiAppendCertChain(pCertContext, hCertStore, cCerts, cPrivKey) Then
+                '--- success
+                pvPkiSystemStoreImportCertificate = True
+            End If
         End If
     End If
 QH:
