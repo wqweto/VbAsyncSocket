@@ -1382,6 +1382,11 @@ Private Sub pvTlsBuildServerHello(uCtx As UcsTlsContext, uOutput As UcsBuffer)
                     End If
                     pvBufferWriteArray uOutput, m_baHelloRetryRandom
                 Else
+                    If (.LocalFeatures And ucsTlsSupportTls13) <> 0 And .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 Then
+                        '--- RFC 8446 section 4.1.3: downgrade protection sentinel for TLS 1.3-capable server negotiating TLS 1.2
+                        pvArrayByte baTemp, &H44, &H4F, &H57, &H4E, &H47, &H52, &H44, &H1
+                        Call CopyMemory(.LocalExchRandom(TLS_HELLO_RANDOM_SIZE - (UBound(baTemp) + 1)), baTemp(0), UBound(baTemp) + 1)
+                    End If
                     pvBufferWriteArray uOutput, .LocalExchRandom
                 End If
                 '--- Legacy Session ID
@@ -2699,6 +2704,8 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
     Dim lCookieSize     As Long
     Dim baSentinel()    As Byte
     Dim baExpected()    As Byte
+    Dim vElem           As Variant
+    Dim bCipherValid    As Boolean
     Dim lIdx            As Long
 
     On Error GoTo EH
@@ -2708,10 +2715,10 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
     End If
     With uCtx
         pvBufferReadLong uInput, .RemoteProtocolVersion, Size:=2
-        If .RemoteProtocolVersion < TLS_PROTOCOL_VERSION_TLS12 Then
+        If .RemoteProtocolVersion <> TLS_PROTOCOL_VERSION_TLS12 Then
             GoTo UnsupportedProtocol
         End If
-        .ProtocolVersion = IIf(.RemoteProtocolVersion <= TLS_PROTOCOL_VERSION_TLS12, TLS_PROTOCOL_VERSION_TLS12, TLS_PROTOCOL_VERSION_TLS13)
+        .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12
         pvBufferReadArray uInput, .RemoteExchRandom, TLS_HELLO_RANDOM_SIZE
         If .HelloRetryRequest Then
             '--- clear HelloRetryRequest
@@ -2726,10 +2733,6 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
             pvBufferReadArray uInput, .RemoteSessionID, lBlockSize
         pvBufferReadBlockEnd uInput
         pvBufferReadLong uInput, lCipherSuite, Size:=2
-        pvTlsSetupCipherSuite uCtx, lCipherSuite
-        #If ImplUseDebugLog Then
-            DebugLog MODULE_NAME, FUNC_NAME, "Using " & pvTlsGetCipherSuiteName(.CipherSuite) & " from " & .RemoteHostName
-        #End If
         If .HelloRetryRequest Then
             .HelloRetryCipherSuite = lCipherSuite
         End If
@@ -2838,6 +2841,31 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
                 Loop
             pvBufferReadBlockEnd uInput
         End If
+        '--- enforce negotiated protocol version and offered cipher suite policy
+        If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
+            If (.LocalFeatures And ucsTlsSupportTls13) = 0 Then
+                GoTo UnsupportedProtocol
+            End If
+        ElseIf .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 Then
+            If (.LocalFeatures And ucsTlsSupportTls12) = 0 Then
+                GoTo UnsupportedProtocol
+            End If
+        Else
+            GoTo UnsupportedProtocol
+        End If
+        For Each vElem In pvTlsGetSortedCipherSuites(.LocalFeatures And IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13, ucsTlsSupportTls13, ucsTlsSupportTls12))
+            If vElem = lCipherSuite Then
+                bCipherValid = True
+                Exit For
+            End If
+        Next
+        If Not bCipherValid Then
+            GoTo UnsupportedCipherSuite
+        End If
+        pvTlsSetupCipherSuite uCtx, lCipherSuite
+        #If ImplUseDebugLog Then
+            DebugLog MODULE_NAME, FUNC_NAME, "Using " & pvTlsGetCipherSuiteName(.CipherSuite) & " from " & .RemoteHostName
+        #End If
         '--- RFC 8446 section 4.1.3: a TLS 1.3-capable client MUST abort with an
         '---   "illegal_parameter" alert when it is negotiated down to TLS 1.2 while
         '---   the last 8 bytes of ServerHello.random carry the downgrade sentinel
@@ -2896,6 +2924,10 @@ InvalidRemoteKey:
 UnsupportedProtocol:
     sError = Replace(ERR_UNSUPPORTED_PROTOCOL, "%1", "&H" & Hex$(uCtx.RemoteProtocolVersion))
     eAlertCode = uscTlsAlertProtocolVersion
+    GoTo QH
+UnsupportedCipherSuite:
+    sError = Replace(ERR_UNSUPPORTED_CIPHER_SUITE, "%1", pvTlsGetCipherSuiteName(lCipherSuite))
+    eAlertCode = uscTlsAlertIllegalParameter
     GoTo QH
 EH:
     sError = Err.Description & " [" & Err.Source & "]"
