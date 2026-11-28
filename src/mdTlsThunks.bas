@@ -6146,68 +6146,114 @@ Private Function pvAsn1EncodePkcs1Signature(baHash() As Byte, baRetVal() As Byte
 QH:
 End Function
 
-Private Function pvAsn1DecodeEcdsaSignature(baRetVal() As Byte, baDerSig() As Byte, ByVal lCurveSize As Long) As Boolean
-    Dim uOutput         As UcsBuffer
-    Dim uInput          As UcsBuffer
-    Dim lType           As Long
-    Dim lSize           As Long
-    Dim baTemp()        As Byte
+Private Function pvAsn1ReadDerLength(baData() As Byte, lPos As Long, ByVal lEnd As Long, lLen As Long) As Boolean
+    Dim lFirst          As Long
+    Dim lNumBytes       As Long
+    Dim lIdx            As Long
     
-    pvArraySwap uInput.Data, 0, baDerSig, 0
-    '--- ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
-    pvBufferReadLong uInput, lType
-    If lType <> LNG_ANS1_TYPE_SEQUENCE Then
-        GoTo QH
+    If lPos >= lEnd Then
+        Exit Function
     End If
-    If uInput.Pos <= UBound(uInput.Data) Then
-        lSize = uInput.Data(uInput.Pos)
-    End If
-    '--- check for long form encoding of length of sequence
-    If lSize > &H83 Then
-        GoTo QH
-    ElseIf lSize > &H80 Then
-        lSize = lSize - &H80 + 1
-        uInput.Data(uInput.Pos) = 0
+    lFirst = baData(lPos)
+    lPos = lPos + 1
+    If lFirst < &H80 Then
+        lLen = lFirst
+    ElseIf lFirst = &H80 Or lFirst > &H82 Then
+        '--- reject indefinite length and lengths > 2 bytes
+        Exit Function
     Else
-        lSize = 1
+        lNumBytes = lFirst - &H80
+        If lPos + lNumBytes > lEnd Then
+            Exit Function
+        End If
+        '--- DER requires minimal encoding: first length byte must be non-zero
+        If baData(lPos) = 0 Then
+            Exit Function
+        End If
+        lLen = 0
+        For lIdx = 1 To lNumBytes
+            lLen = lLen * &H100& + baData(lPos)
+            lPos = lPos + 1
+        Next
+        If lLen < &H80 Then
+            Exit Function
+        End If
     End If
-    pvBufferReadBlockStart uInput, Size:=lSize
-        pvBufferReadLong uInput, lType
-        If lType <> LNG_ANS1_TYPE_INTEGER Then
+    If lPos + lLen > lEnd Then
+        Exit Function
+    End If
+    pvAsn1ReadDerLength = True
+End Function
+
+Private Function pvAsn1DecodeEcdsaSignature(baRetVal() As Byte, baDerSig() As Byte, ByVal lCurveSize As Long) As Boolean
+    Const FUNC_NAME     As String = "Asn1DecodeEcdsaSignature"
+    Dim lTotalSize      As Long
+    Dim lPos            As Long
+    Dim lSeqLen         As Long
+    Dim lIntLen         As Long
+    Dim lPart           As Long
+    
+    '--- ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
+    lTotalSize = pvArraySize(baDerSig)
+    If lCurveSize <= 0 Or lTotalSize < 6 Then
+        GoTo QH
+    End If
+    If baDerSig(0) <> LNG_ANS1_TYPE_SEQUENCE Then
+        GoTo QH
+    End If
+    lPos = 1
+    If Not pvAsn1ReadDerLength(baDerSig, lPos, lTotalSize, lSeqLen) Then
+        GoTo QH
+    End If
+    If lPos + lSeqLen <> lTotalSize Then
+        GoTo QH
+    End If
+    pvArrayAllocate baRetVal, 2 * lCurveSize, FUNC_NAME & ".baRetVal"
+    For lPart = 0 To 1
+        If lPos >= lTotalSize Then
             GoTo QH
         End If
-        pvBufferReadLong uInput, lSize
-        pvBufferReadArray uInput, baTemp, lSize
-        If lSize <= lCurveSize Then
-            uOutput.Size = lCurveSize - lSize
-            pvBufferWriteArray uOutput, baTemp
-        Else
-            uOutput.Size = 0
-            pvBufferWriteBlob uOutput, VarPtr(baTemp(lSize - lCurveSize)), lCurveSize
-        End If
-        pvBufferReadLong uInput, lType
-        If lType <> LNG_ANS1_TYPE_INTEGER Then
+        If baDerSig(lPos) <> LNG_ANS1_TYPE_INTEGER Then
             GoTo QH
         End If
-        pvBufferReadLong uInput, lSize
-        pvBufferReadArray uInput, baTemp, lSize
-        If lSize <= lCurveSize Then
-            uOutput.Size = lCurveSize + lCurveSize - lSize
-            pvBufferWriteArray uOutput, baTemp
-        Else
-            uOutput.Size = lCurveSize
-            pvBufferWriteBlob uOutput, VarPtr(baTemp(lSize - lCurveSize)), lCurveSize
-        End If
-        If uInput.Stack(1) <> uInput.Pos Then
+        lPos = lPos + 1
+        If Not pvAsn1ReadDerLength(baDerSig, lPos, lTotalSize, lIntLen) Then
             GoTo QH
         End If
-    pvBufferReadBlockEnd uInput
-    pvBufferWriteEOF uOutput
+        If lIntLen < 1 Then
+            GoTo QH
+        End If
+        '--- reject negative DER INTEGERs
+        If (baDerSig(lPos) And &H80) <> 0 Then
+            GoTo QH
+        End If
+        '--- strip at most one canonical DER positive sign byte
+        If baDerSig(lPos) = 0 Then
+            If lIntLen = 1 Then
+                '--- reject zero r or s
+                GoTo QH
+            ElseIf (baDerSig(lPos + 1) And &H80) = 0 Then
+                '--- reject non-minimal leading zero byte
+                GoTo QH
+            End If
+            lPos = lPos + 1
+            lIntLen = lIntLen - 1
+        End If
+        If lIntLen > lCurveSize Then
+            GoTo QH
+        End If
+        Call CopyMemory(baRetVal(lPart * lCurveSize + lCurveSize - lIntLen), baDerSig(lPos), lIntLen)
+        lPos = lPos + lIntLen
+    Next
+    If lPos <> lTotalSize Then
+        GoTo QH
+    End If
     '--- success
     pvAsn1DecodeEcdsaSignature = True
 QH:
-    pvArraySwap baDerSig, 0, uInput.Data, 0
-    baRetVal = uOutput.Data
+    If Not pvAsn1DecodeEcdsaSignature Then
+        Erase baRetVal
+    End If
 End Function
 
 Private Function pvAsn1EncodeEcdsaSignature(baRetVal() As Byte, baPlainSig() As Byte, ByVal lPartSize As Long) As Boolean
