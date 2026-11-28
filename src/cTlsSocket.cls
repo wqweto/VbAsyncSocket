@@ -2001,10 +2001,10 @@ Private Sub m_oAsyncSocket_OnSend()
     
     On Error GoTo EH
     If m_bUseTls Then
-        If Not TlsIsReady(m_uCtx) Then
+        If Not pvHandleSend() Then
             GoTo QH
         End If
-        If Not pvHandleSend() Then
+        If Not TlsIsReady(m_uCtx) Then
             GoTo QH
         End If
         If m_lSendPos = 0 Then
