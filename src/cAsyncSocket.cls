@@ -202,6 +202,7 @@ Private Declare Function PostMessage Lib "user32" Alias "PostMessageA" (ByVal hW
 Private Declare Function WideCharToMultiByte Lib "kernel32" (ByVal CodePage As Long, ByVal dwFlags As Long, ByVal lpWideCharStr As Long, ByVal cchWideChar As Long, lpMultiByteStr As Any, ByVal cchMultiByte As Long, ByVal lpDefaultChar As Long, ByVal lpUsedDefaultChar As Long) As Long
 Private Declare Function MultiByteToWideChar Lib "kernel32" (ByVal CodePage As Long, ByVal dwFlags As Long, lpMultiByteStr As Any, ByVal cchMultiByte As Long, ByVal lpWideCharStr As Long, ByVal cchWideChar As Long) As Long
 Private Declare Function CreateWindowEx Lib "user32" Alias "CreateWindowExA" (ByVal dwExStyle As Long, ByVal lpClassName As String, ByVal lpWindowName As String, ByVal dwStyle As Long, ByVal lX As Long, ByVal lY As Long, ByVal nWidth As Long, ByVal nHeight As Long, ByVal hWndParent As Long, ByVal hMenu As Long, ByVal hInstance As Long, lpParam As Any) As Long
+Private Declare Function DestroyWindow Lib "user32" (ByVal hWnd As Long) As Long
 Private Declare Function SetWindowLong Lib "user32" Alias "SetWindowLongA" (ByVal hWnd As Long, ByVal nIndex As Long, ByVal dwNewLong As Long) As Long
 Private Declare Function vbaObjSetAddref Lib "msvbvm60" Alias "__vbaObjSetAddref" (oDest As Any, ByVal lSrcPtr As Long) As Long
 Private Declare Function GetCurrentProcessId Lib "kernel32" () As Long
@@ -468,6 +469,10 @@ Public Function Create( _
         m_lLastError = WSAEALREADY
         GoTo QH
     End If
+    If m_oHelperWindow Is Nothing Then
+        m_lLastError = WSANOTINITIALISED
+        GoTo QH
+    End If
     If m_oHelperWindow.frMessageHWnd = 0 Then
         m_lLastError = WSANOTINITIALISED
         GoTo QH
@@ -552,12 +557,18 @@ Public Function Detach() As Long
 
     On Error GoTo EH
     m_lLastError = 0
+    pvCancelResolve
     Detach = m_hSocket
-    '--- note: prevent closesocket(m_hSocket) being called
-    ThunkPrivateData(m_pCleanup) = INVALID_SOCKET
-    m_oHelperWindow.frRemoveSocket Me, m_lIndex
-    m_hSocket = INVALID_SOCKET
-    Set m_pCleanup = Nothing
+    If m_hSocket <> INVALID_SOCKET Then
+        If Not m_oHelperWindow Is Nothing Then
+            Call WSAAsyncSelect(m_hSocket, m_oHelperWindow.frMessageHWnd, 0, 0)
+            m_oHelperWindow.frRemoveSocket Me, m_lIndex
+        End If
+        '--- note: prevent closesocket(m_hSocket) being called
+        ThunkPrivateData(m_pCleanup) = INVALID_SOCKET
+        m_hSocket = INVALID_SOCKET
+        Set m_pCleanup = Nothing
+    End If
     Exit Function
 EH:
     PrintError FUNC_NAME
@@ -831,7 +842,10 @@ Public Function ReceiveArray( _
     
     On Error GoTo EH
     lBytes = AvailableBytes
-    If lBytes <= 0 Then
+    If lBytes = SOCKET_ERROR Then
+        Buffer = vbNullString
+        GoTo QH
+    ElseIf lBytes <= 0 Then
         Buffer = vbNullString
     Else
         ReDim Buffer(0 To lBytes - 1) As Byte
@@ -845,7 +859,7 @@ Public Function ReceiveArray( _
             If lSize = SOCKET_ERROR Then
                 m_lLastError = Err.LastDllError
                 GoTo QH
-            ElseIf lSize = 0 Or SockOpt(ucsSsoType) <> ucsSckStream Then
+            ElseIf lSize = 0 Or (Flags And MSG_PEEK) <> 0 Or SockOpt(ucsSsoType) <> ucsSckStream Then
                 If lPos + lSize = 0 Then
                     Buffer = vbNullString
                 Else
@@ -1006,16 +1020,28 @@ End Function
 
 Public Function GetErrorDescription(ByVal ErrorCode As Long) As String
     Const FUNC_NAME     As String = "GetErrorDescription"
+    Static hMsWsock     As Long
+    Static hWinHttp     As Long
     Dim lSize           As Long
     
     On Error GoTo EH
     GetErrorDescription = String$(2000, 0)
     lSize = FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM Or FORMAT_MESSAGE_IGNORE_INSERTS, 0, ErrorCode, 0, GetErrorDescription, Len(GetErrorDescription), 0)
     If lSize = 0 Then
-        lSize = FormatMessage(FORMAT_MESSAGE_FROM_HMODULE Or FORMAT_MESSAGE_IGNORE_INSERTS, LoadLibrary("mswsock"), ErrorCode And &HFFFF&, 0, GetErrorDescription, Len(GetErrorDescription), 0)
+        If hMsWsock = 0 Then
+            hMsWsock = LoadLibrary("mswsock")
+        End If
+        If hMsWsock <> 0 Then
+            lSize = FormatMessage(FORMAT_MESSAGE_FROM_HMODULE Or FORMAT_MESSAGE_IGNORE_INSERTS, hMsWsock, ErrorCode And &HFFFF&, 0, GetErrorDescription, Len(GetErrorDescription), 0)
+        End If
     End If
     If lSize = 0 Then
-        lSize = FormatMessage(FORMAT_MESSAGE_FROM_HMODULE Or FORMAT_MESSAGE_IGNORE_INSERTS, LoadLibrary("winhttp"), ErrorCode And &HFFFF&, 0, GetErrorDescription, Len(GetErrorDescription), 0)
+        If hWinHttp = 0 Then
+            hWinHttp = LoadLibrary("winhttp")
+        End If
+        If hWinHttp <> 0 Then
+            lSize = FormatMessage(FORMAT_MESSAGE_FROM_HMODULE Or FORMAT_MESSAGE_IGNORE_INSERTS, hWinHttp, ErrorCode And &HFFFF&, 0, GetErrorDescription, Len(GetErrorDescription), 0)
+        End If
     End If
     If lSize = 0 Then
         GetErrorDescription = Replace("Unknown error (%1)", "%1", "&H" & Hex$(ErrorCode))
@@ -1160,7 +1186,7 @@ Private Sub pvDoNotify(ByVal wParam As Long, ByVal lParam As Long)
                 GoTo QH
             End If
         End If
-        If lBytes <> 0 Then
+        If lBytes <> 0 Or SockOpt(ucsSsoType) <> ucsSckStream Then
             RaiseEvent OnReceive
         Else
             Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
@@ -1280,8 +1306,10 @@ End Sub
 Private Sub pvClose()
     '--- note: used in terminate -> no error handling
     If m_hSocket <> INVALID_SOCKET Then
-        Call WSAAsyncSelect(m_hSocket, m_oHelperWindow.frMessageHWnd, 0, 0)
-        m_oHelperWindow.frRemoveSocket Me, m_lIndex
+        If Not m_oHelperWindow Is Nothing Then
+            Call WSAAsyncSelect(m_hSocket, m_oHelperWindow.frMessageHWnd, 0, 0)
+            m_oHelperWindow.frRemoveSocket Me, m_lIndex
+        End If
         m_hSocket = INVALID_SOCKET
         Set m_pCleanup = Nothing
     End If
@@ -1710,7 +1738,7 @@ Public Function SyncWaitForEvent( _
             '--- success
             m_lLastError = 0
             SyncWaitForEvent = True
-            GoTo QH
+            Exit Function
         End If
     End If
     If (EventMask And ucsSfdRead) <> 0 Then
@@ -1819,6 +1847,7 @@ QH:
     Exit Function
 EH:
     PrintError FUNC_NAME
+    Resume QH
 End Function
 
 Public Sub SyncCancelWait()
@@ -1842,7 +1871,7 @@ Public Sub SyncProcessMsgQueue()
     lErrorParam = m_lPendingErrorParam
     m_lPendingEvents = 0
     m_lPendingErrorParam = 0
-    For Each vEvent In Array(ucsSfdConnect, ucsSfdAccept, ucsSfdRead, ucsSfdOob, ucsSfdWrite, ucsSfdClose)
+    For Each vEvent In Array(ucsSfdConnect, ucsSfdAccept, ucsSfdRead, [_ucsSfdForceRead], ucsSfdOob, ucsSfdWrite, ucsSfdClose)
         If (lErrorParam And &HFFFF&) = vEvent Then
             pvDoNotify hSocket, lErrorParam
         ElseIf (lEvents And vEvent) <> 0 Then
@@ -2171,6 +2200,8 @@ Private Sub Class_Initialize()
     Dim baWSAData()     As Byte
     Dim lProcessId      As Long
     
+    m_hSocket = INVALID_SOCKET
+    m_lIndex = -1
     sHelperName = GetCurrentProcessId() & ":" & App.ThreadID & ":" & STR_HELPER_NAME
     hWndParent = HWND_MESSAGE
     Do
@@ -2197,11 +2228,9 @@ Private Sub Class_Initialize()
         End If
         If lPtr <> 0 Then
             Set m_oHelperWindow = pvToSocket(lPtr)
-        Else
+        ElseIf hWndHelper <> 0 Then
             Set m_oHelperWindow = New cAsyncSocket
         End If
-        m_hSocket = INVALID_SOCKET
-        m_lIndex = -1
     Else
         '-- init helper window
         ReDim baWSAData(0 To 1000) As Byte
@@ -2212,6 +2241,8 @@ Private Sub Class_Initialize()
                 Call SetWindowLong(hWndHelper, GWL_USERDATA, ObjPtr(Me))
                 Set .Notify = InitAsyncSelectNotifyThunk(hWndHelper, Me, pvAddressOfNotifyProc.NotifyProc(0, 0, 0, 0))
                 Set .Cleanup = InitCleanupThunk(hWndHelper, "user32", "DestroyWindow")
+            Else
+                Call DestroyWindow(hWndHelper)
             End If
             ReDim .SocketPtr(0 To 511) As Long
         End With
