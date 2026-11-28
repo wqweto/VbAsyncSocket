@@ -2337,6 +2337,9 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                         .RemoteTickets.Add baMessage
                     End If
                 Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12, TLS_HANDSHAKE_FINISHED, -1)
+                    If pvArraySize(.RemoteTrafficKey) = 0 Or pvArraySize(.RemoteLegacyNextTrafficKey) > 0 Then
+                        GoTo MissingTrafficKeys
+                    End If
                     pvBufferReadArray uInput, baMessage, lMessageSize
                     pvTlsGetHandshakeHash uCtx, baHandshakeHash
                     pvTlsKdfLegacyPrf uVerify.Data, .DigestAlgo, .MasterSecret, "server finished", baHandshakeHash, TLS_VERIFY_DATA_SIZE
@@ -2483,7 +2486,7 @@ RenegotiateClientHello:
             Case ucsTlsStateExpectClientFinished
                 Select Case lMessageType
                 Case TLS_HANDSHAKE_FINISHED
-                    If pvArraySize(.RemoteTrafficKey) = 0 Then
+                    If pvArraySize(.RemoteTrafficKey) = 0 Or (.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 And pvArraySize(.RemoteLegacyNextTrafficKey) > 0) Then
                         GoTo MissingTrafficKeys
                     End If
                     pvBufferReadArray uInput, baMessage, lMessageSize
