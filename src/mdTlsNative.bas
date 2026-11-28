@@ -33,6 +33,7 @@ Private Const SCH_CREDENTIALS_VERSION                   As Long = 5
 Private Const SP_PROT_TLS1_0                            As Long = &H40 Or &H80
 Private Const SP_PROT_TLS1_1                            As Long = &H100 Or &H200
 Private Const SP_PROT_TLS1_2                            As Long = &H400 Or &H800
+Private Const SP_PROT_TLS1_3                            As Long = &H1000 Or &H2000
 Private Const SCH_CRED_MANUAL_CRED_VALIDATION           As Long = 8
 Private Const SCH_CRED_NO_DEFAULT_CREDS                 As Long = &H10
 Private Const SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT As Long = &H400
@@ -659,8 +660,12 @@ RetryCredentials:
                     uNewCred.dwFlags = uCred.dwFlags Or SCH_USE_STRONG_CRYPTO
                     uNewCred.cTlsParameters = 1
                     uNewCred.pTlsParameters = VarPtr(uNewParams)
-                    If uCred.grbitEnabledProtocols <> 0 Then
-                        uNewParams.grbitDisabledProtocols = Not uCred.grbitEnabledProtocols
+                    If (.LocalFeatures And ucsTlsSupportAll) <> ucsTlsSupportAll Then
+                        uNewParams.grbitDisabledProtocols = Not ( _
+                            IIf((.LocalFeatures And ucsTlsSupportTls10) <> 0, SP_PROT_TLS1_0, 0) Or _
+                            IIf((.LocalFeatures And ucsTlsSupportTls11) <> 0, SP_PROT_TLS1_1, 0) Or _
+                            IIf((.LocalFeatures And ucsTlsSupportTls12) <> 0, SP_PROT_TLS1_2, 0) Or _
+                            IIf((.LocalFeatures And ucsTlsSupportTls13) <> 0, SP_PROT_TLS1_3, 0))
                     End If
                     hResult = AcquireCredentialsHandle(0, StrPtr(UNISP_NAME), IIf(.IsServer, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND), 0, uNewCred, 0, 0, .hTlsCredentials, 0)
                 End If
