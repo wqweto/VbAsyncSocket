@@ -1793,8 +1793,6 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
                 If .RemoteTrafficSeqNo = -1 Then
                     GoTo RecordOverflow
                 End If
-RetryDecrypt:
-                uInput.Pos = lRecordPos + 5
                 lEnd = uInput.Pos + lRecordSize - .TagSize
                 bResult = False
                 pvArrayXor baRemoteIV, .RemoteTrafficIV, .RemoteTrafficSeqNo
@@ -1824,11 +1822,6 @@ RetryDecrypt:
                     bResult = pvTlsBulkDecrypt(.BulkAlgo, baRemoteIV, .RemoteTrafficKey, uAad.Data, 0, uAad.Size, uInput.Data, uInput.Pos, lEnd - uInput.Pos + .TagSize)
                 End If
                 If Not bResult Then
-                    If .RemoteTrafficSeqNo = 0 Then
-                        '--- note: TLS1_3_CLIENT sometimes sends close_notify during handshake (i.e. before TLS_HANDSHAKE_FINISHED) and drops first encrypted record
-                        .RemoteTrafficSeqNo = 1
-                        GoTo RetryDecrypt
-                    End If
                     GoTo DecryptionFailed
                 End If
                 #If (ImplCaptureTraffic And 1) <> 0 Then
@@ -2600,12 +2593,12 @@ RenegotiateClientHello:
                     .PrevRecordType = 0
                     GoTo RenegotiateClientHello
 #End If
-                Case TLS_HANDSHAKE_NEW_SESSION_TICKET
+                Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And Not .IsServer, TLS_HANDSHAKE_NEW_SESSION_TICKET, -1)
                     pvBufferReadArray uInput, baMessage, lMessageSize
                     If Not .RemoteTickets Is Nothing Then
                         .RemoteTickets.Add baMessage
                     End If
-                Case TLS_HANDSHAKE_KEY_UPDATE
+                Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13, TLS_HANDSHAKE_KEY_UPDATE, -1)
                     #If ImplUseDebugLog Then
                         DebugLog MODULE_NAME, FUNC_NAME, "Received TLS_HANDSHAKE_KEY_UPDATE"
                     #End If
@@ -2625,7 +2618,7 @@ RenegotiateClientHello:
                         GoTo UnexpectedMessageType
                     End If
                     pvTlsDeriveKeyUpdate uCtx, lRequestUpdate <> 0
-                Case TLS_HANDSHAKE_CERTIFICATE_REQUEST
+                Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And Not .IsServer, TLS_HANDSHAKE_CERTIFICATE_REQUEST, -1)
                     If Not pvTlsParseHandshakeCertificateRequest(uCtx, uInput, sError, eAlertCode) Then
                         GoTo QH
                     End If
