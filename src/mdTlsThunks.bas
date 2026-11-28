@@ -2198,7 +2198,7 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                     pvBufferWriteString uVerify, Space$(64) & "TLS 1.3, server CertificateVerify" & Chr$(0)
                     pvBufferWriteArray uVerify, baHandshakeHash
                     pvBufferWriteEOF uVerify
-                    If Not pvTlsSignatureVerify(baCert, lSignatureScheme, uVerify.Data, baSignature, sError, eAlertCode) Then
+                    If Not pvTlsSignatureVerify(baCert, lSignatureScheme, uVerify.Data, baSignature, sError, eAlertCode, ProtocolVersion:=.ProtocolVersion) Then
                         GoTo QH
                     End If
                 Case TLS_HANDSHAKE_FINISHED
@@ -2252,7 +2252,7 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                     pvBufferWriteArray uVerify, .RemoteExchRandom
                     pvBufferWriteBlob uVerify, VarPtr(uInput.Data(lSignPos)), lSignSize
                     pvBufferWriteEOF uVerify
-                    If Not pvTlsSignatureVerify(baCert, lSignatureScheme, uVerify.Data, baSignature, sError, eAlertCode) Then
+                    If Not pvTlsSignatureVerify(baCert, lSignatureScheme, uVerify.Data, baSignature, sError, eAlertCode, ProtocolVersion:=.ProtocolVersion) Then
                         GoTo QH
                     End If
                 Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12, TLS_HANDSHAKE_SERVER_HELLO_DONE, -1)
@@ -4804,7 +4804,7 @@ QH:
     End If
 End Sub
 
-Private Function pvTlsSignatureVerify(baCert() As Byte, ByVal lSignatureScheme As Long, baVerifyData() As Byte, baSignature() As Byte, sError As String, eAlertCode As UcsTlsAlertDescriptionsEnum) As Boolean
+Private Function pvTlsSignatureVerify(baCert() As Byte, ByVal lSignatureScheme As Long, baVerifyData() As Byte, baSignature() As Byte, sError As String, eAlertCode As UcsTlsAlertDescriptionsEnum, Optional ByVal ProtocolVersion As Long = TLS_PROTOCOL_VERSION_TLS12) As Boolean
     Const FUNC_NAME     As String = "pvTlsSignatureVerify"
     Dim uCertInfo       As UcsKeyInfo
     Dim lHashSize       As Long
@@ -4823,6 +4823,12 @@ Private Function pvTlsSignatureVerify(baCert() As Byte, ByVal lSignatureScheme A
     lHashSize = pvTlsSignatureHashSize(lSignatureScheme)
     Select Case lSignatureScheme
     Case TLS_SIGNATURE_RSA_PKCS1_SHA1, TLS_SIGNATURE_RSA_PKCS1_SHA224, TLS_SIGNATURE_RSA_PKCS1_SHA256, TLS_SIGNATURE_RSA_PKCS1_SHA384, TLS_SIGNATURE_RSA_PKCS1_SHA512
+        If ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
+            GoTo UnsupportedSignatureScheme
+        End If
+        If uCertInfo.AlgoObjId <> szOID_RSA_RSA Then
+            GoTo UnsupportedPublicKey
+        End If
         If Not pvCryptoRsaModExp(baSignature, uCertInfo.PubExp, uCertInfo.Modulus, baDecr) Then
             GoTo InvalidSignature
         End If
@@ -4831,6 +4837,9 @@ Private Function pvTlsSignatureVerify(baCert() As Byte, ByVal lSignatureScheme A
         End If
     Case TLS_SIGNATURE_RSA_PSS_RSAE_SHA256, TLS_SIGNATURE_RSA_PSS_RSAE_SHA384, TLS_SIGNATURE_RSA_PSS_RSAE_SHA512, _
             TLS_SIGNATURE_RSA_PSS_PSS_SHA256, TLS_SIGNATURE_RSA_PSS_PSS_SHA384, TLS_SIGNATURE_RSA_PSS_PSS_SHA512
+        If uCertInfo.AlgoObjId <> szOID_RSA_RSA Then
+            GoTo UnsupportedPublicKey
+        End If
         If Not pvCryptoRsaModExp(baSignature, uCertInfo.PubExp, uCertInfo.Modulus, baDecr) Then
             GoTo InvalidSignature
         End If
@@ -4838,6 +4847,9 @@ Private Function pvTlsSignatureVerify(baCert() As Byte, ByVal lSignatureScheme A
             GoTo InvalidSignature
         End If
     Case TLS_SIGNATURE_ECDSA_SHA1, TLS_SIGNATURE_ECDSA_SECP256R1_SHA256, TLS_SIGNATURE_ECDSA_SECP384R1_SHA384, TLS_SIGNATURE_ECDSA_SECP521R1_SHA512
+        If ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And lSignatureScheme = TLS_SIGNATURE_ECDSA_SHA1 Then
+            GoTo UnsupportedSignatureScheme
+        End If
         If uCertInfo.AlgoObjId <> szOID_ECC_PUBLIC_KEY Then
             GoTo UnsupportedPublicKey
         End If
@@ -5557,11 +5569,17 @@ Private Function pvCryptoEmsaPkcs1Decode(baMessage() As Byte, baEnc() As Byte, B
     Dim lIdx            As Long
     Dim lPos            As Long
     
+    If pvArraySize(baEnc) < 11 Then
+        GoTo QH
+    End If
     If baEnc(0) <> &H0 Or baEnc(1) <> &H1 Then
         GoTo QH
     End If
     pvArrayHash lHashSize, baMessage, baHash
     If Not pvAsn1EncodePkcs1Signature(baHash, baDerHash) Then
+        GoTo QH
+    End If
+    If pvArraySize(baEnc) < pvArraySize(baDerHash) + 11 Then
         GoTo QH
     End If
     For lPos = 2 To UBound(baEnc) - UBound(baDerHash) - 2
@@ -6775,20 +6793,34 @@ End Sub
 
 Private Function pvCryptoRsaModExp(baBase() As Byte, baExp() As Byte, baModulus() As Byte, baRetVal() As Byte) As Boolean
     Const FUNC_NAME     As String = "CryptoRsaModExp"
+    Dim lSize           As Long
     
-    pvArrayAllocate baRetVal, UBound(baBase) + 1, FUNC_NAME & ".baRetVal"
+    lSize = pvArraySize(baModulus)
+    If lSize <= 0 Or pvArraySize(baBase) <> lSize Or pvArraySize(baExp) <> lSize Then
+        Exit Function
+    End If
+    pvArrayAllocate baRetVal, lSize, FUNC_NAME & ".baRetVal"
     Debug.Assert pvPatchTrampoline(AddressOf pvCallRsaModExp)
-    Call pvCallRsaModExp(m_uData.Pfn(ucsPfnRsaModExp), UBound(baBase) + 1, baBase(0), baExp(0), baModulus(0), baRetVal(0))
+    Call pvCallRsaModExp(m_uData.Pfn(ucsPfnRsaModExp), lSize, baBase(0), baExp(0), baModulus(0), baRetVal(0))
     '--- success
     pvCryptoRsaModExp = True
 End Function
 
 Private Function pvCryptoRsaCrtModExp(baBase() As Byte, baExp() As Byte, baModulus() As Byte, baPrime1() As Byte, baPrime2() As Byte, baCoefficient() As Byte, baRetVal() As Byte) As Boolean
     Const FUNC_NAME     As String = "CryptoRsaCrtModExp"
+    Dim lSize           As Long
     
-    pvArrayAllocate baRetVal, UBound(baBase) + 1, FUNC_NAME & ".baRetVal"
+    lSize = pvArraySize(baModulus)
+    If lSize < 2 Or (lSize And 1) <> 0 Then
+        Exit Function
+    End If
+    If pvArraySize(baBase) <> lSize Or pvArraySize(baExp) <> lSize _
+            Or pvArraySize(baPrime1) <> lSize \ 2 Or pvArraySize(baPrime2) <> lSize \ 2 Or pvArraySize(baCoefficient) <> lSize \ 2 Then
+        Exit Function
+    End If
+    pvArrayAllocate baRetVal, lSize, FUNC_NAME & ".baRetVal"
     Debug.Assert pvPatchTrampoline(AddressOf pvCallRsaCrtModExp)
-    Call pvCallRsaCrtModExp(m_uData.Pfn(ucsPfnRsaCrtModExp), UBound(baBase) + 1, baBase(0), baExp(0), baModulus(0), baPrime1(0), baPrime2(0), baCoefficient(0), baRetVal(0))
+    Call pvCallRsaCrtModExp(m_uData.Pfn(ucsPfnRsaCrtModExp), lSize, baBase(0), baExp(0), baModulus(0), baPrime1(0), baPrime2(0), baCoefficient(0), baRetVal(0))
     '--- success
     pvCryptoRsaCrtModExp = True
 End Function
