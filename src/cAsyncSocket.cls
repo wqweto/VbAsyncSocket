@@ -532,6 +532,10 @@ Public Function Attach( _
     End If
     Set m_pCleanup = InitCleanupThunk(m_hSocket, "ws2_32", "closesocket")
     If Not AsyncSelect(EventMask) Then
+        ThunkPrivateData(m_pCleanup) = INVALID_SOCKET
+        m_oHelperWindow.frRemoveSocket Me, m_lIndex
+        m_hSocket = INVALID_SOCKET
+        Set m_pCleanup = Nothing
         GoTo QH
     End If
     '--- success
