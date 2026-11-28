@@ -1776,11 +1776,12 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
                 If lRecordSize > TLS_MAX_ENCRYPTED_RECORD_SIZE + .MacSize + .IvExplicitSize Then
                     GoTo RecordOverflow
                 End If
-                If lRecordSize < .TagSize + .MacSize Then
+                If lRecordSize < .TagSize + .MacSize + .IvExplicitSize + IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13, 1, IIf(.MacSize > 0, IIf(.RemoteEncryptThenMac, .IvSize, 1), 0)) Then
                     GoTo RecordMacFailed
                 End If
-                lEnd = uInput.Pos + lRecordSize - .TagSize
 RetryDecrypt:
+                uInput.Pos = lRecordPos + 5
+                lEnd = uInput.Pos + lRecordSize - .TagSize
                 bResult = False
                 pvArrayXor baRemoteIV, .RemoteTrafficIV, .RemoteTrafficSeqNo
                 If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
@@ -6707,6 +6708,9 @@ Private Function pvCryptoBulkChacha20Poly1305Decrypt( _
     Debug.Assert pvArraySize(baNonce) = LNG_CHACHA20POLY1305_IVSZ
     Debug.Assert pvArraySize(baKey) = LNG_CHACHA20_KEYSZ
     Debug.Assert pvArraySize(baBuffer) >= lPos + lSize
+    If lSize < LNG_CHACHA20POLY1305_TAGSZ Or lPos < 0 Or lPos + lSize > pvArraySize(baBuffer) Then
+        Exit Function
+    End If
     Debug.Assert pvPatchTrampoline(AddressOf pvCallChacha20Poly1305Decrypt)
     If pvCallChacha20Poly1305Decrypt(m_uData.Pfn(ucsPfnChacha20Poly1305Decrypt), _
             baKey(0), baNonce(0), _
@@ -6747,6 +6751,9 @@ Private Function pvCryptoBulkAesGcmDecrypt( _
     Debug.Assert pvArraySize(baNonce) = LNG_AESGCM_IVSZ
     Debug.Assert pvArraySize(baKey) = LNG_AES128_KEYSZ Or pvArraySize(baKey) = LNG_AES256_KEYSZ
     Debug.Assert pvArraySize(baBuffer) >= lPos + lSize
+    If lSize < LNG_AESGCM_TAGSZ Or lPos < 0 Or lPos + lSize > pvArraySize(baBuffer) Then
+        Exit Function
+    End If
     Debug.Assert pvPatchTrampoline(AddressOf pvCallAesGcmDecrypt)
     If pvCallAesGcmDecrypt(m_uData.Pfn(ucsPfnAesGcmDecrypt), _
             baBuffer(lPos), _
@@ -6780,7 +6787,7 @@ Private Function pvCryptoBulkAesCbcDecrypt( _
     Debug.Assert pvArraySize(baNonce) = LNG_AESCBC_IVSZ
     Debug.Assert pvArraySize(baKey) = LNG_AES128_KEYSZ Or pvArraySize(baKey) = LNG_AES256_KEYSZ
     Debug.Assert pvArraySize(baBuffer) >= lPos + lSize
-    If lSize Mod pvArraySize(baNonce) = 0 Then
+    If lSize > 0 And lPos >= 0 And lPos + lSize <= pvArraySize(baBuffer) And (lSize Mod pvArraySize(baNonce)) = 0 Then
         Debug.Assert pvPatchTrampoline(AddressOf pvCallAesCbcDecrypt)
         Call pvCallAesCbcDecrypt(m_uData.Pfn(ucsPfnAesCbcDecrypt), _
                 baBuffer(lPos), baBuffer(lPos), lSize, _
