@@ -113,13 +113,15 @@ Private Const E_POINTER                             As Long = &H80004003
 Private Const E_INSUFFICIENTMEMORY                  As Long = &H80030008
 '--- for Modern Subclassing Thunk (MST)
 Private Const MEM_COMMIT                    As Long = &H1000
+Private Const MEM_RELEASE                   As Long = &H8000&
 Private Const PAGE_EXECUTE_READWRITE        As Long = &H40
 Private Const SIGN_BIT                      As Long = &H80000000
 
 Private Declare Sub CopyMemory Lib "kernel32" Alias "RtlMoveMemory" (Destination As Any, Source As Any, ByVal Length As Long)
 Private Declare Function ArrPtr Lib "msvbvm60" Alias "VarPtr" (Ptr() As Any) As Long
 Private Declare Function IsBadReadPtr Lib "kernel32" (ByVal lp As Long, ByVal ucb As Long) As Long
-Private Declare Function VirtualProtect Lib "kernel32" (lpAddress As Any, ByVal dwSize As Long, ByVal flNewProtect As Long, lpflOldProtect As Long) As Long
+Private Declare Function VirtualAlloc Lib "kernel32" (ByVal lpAddress As Long, ByVal dwSize As Long, ByVal flAllocationType As Long, ByVal flProtect As Long) As Long
+Private Declare Function VirtualFree Lib "kernel32" (ByVal lpAddress As Long, ByVal dwSize As Long, ByVal dwFreeType As Long) As Long
 Private Declare Function GlobalFree Lib "kernel32" (ByVal hMem As Long) As Long
 Private Declare Function lstrlenW Lib "kernel32" (ByVal lpString As Long) As Long
 Private Declare Function GetVersion Lib "kernel32" () As Long
@@ -148,7 +150,6 @@ Private Declare Function archive_read_data_u Lib "archiveint" Alias "archive_rea
     Private Declare Function QueryPerformanceCounter Lib "kernel32" (lpPerformanceCount As Currency) As Long
     Private Declare Function QueryPerformanceFrequency Lib "kernel32" (lpFrequency As Currency) As Long
     '--- for Modern Subclassing Thunk (MST)
-    Private Declare Function VirtualAlloc Lib "kernel32" (ByVal lpAddress As Long, ByVal dwSize As Long, ByVal flAllocationType As Long, ByVal flProtect As Long) As Long
     Private Declare Function CallWindowProc Lib "user32" Alias "CallWindowProcA" (ByVal lpPrevWndFunc As Long, ByVal hWnd As Long, ByVal Msg As Long, ByVal wParam As Long, ByVal lParam As Long) As Long
     Private Declare Function GetModuleHandle Lib "kernel32" Alias "GetModuleHandleA" (ByVal lpModuleName As String) As Long
     Private Declare Function GetProcAddress Lib "kernel32" (ByVal hModule As Long, ByVal lpProcName As String) As Long
@@ -171,12 +172,14 @@ Private Const HDR_CONTENT_TYPE      As String = "Content-Type"
 Private Const HDR_CONTENT_LENGTH    As String = "Content-Length"
 Private Const HDR_LOCATION          As String = "Location"
 Private Const HDR_CONNECTION        As String = "Connection"
+Private Const HDR_AUTHORIZATION     As String = "Authorization"
 Private Const HDR_PROXY_AUTH        As String = "Proxy-Authorization"
 Private Const HDR_PROXY_CONNECTION  As String = "Proxy-Connection"
 Private Const HDR_SET_COOKIE        As String = "Set-Cookie"
 Private Const HDR_COOKIE            As String = "Cookie"
 Private Const HDR_DELIM             As String = vbCrLf & vbCrLf
 Private Const DEF_BUFFER_SIZE       As Long = 256& * 1024
+Private Const MAX_DECOMPRESS_SIZE   As Long = 64& * 1024 * 1024
 Private Const DEF_USER_AGENT        As String = "Mozilla/4.0 (compatible; Win32; VbAsyncSocket)"
 Private Const DEF_CONTENT_TYPE      As String = "text/plain"
 Private Const DEF_CHARSET           As String = "charset=utf-8"
@@ -255,6 +258,7 @@ Private Type UcsResponseType
     CurrentRedirect     As Long
     TransferEncoding    As String
     TransferChunks()    As UcsBuffer
+    ChunkedDone         As Boolean
     ContentEncoding     As String
     ContentData()       As Byte
     RecvBuffer          As UcsBuffer
@@ -355,6 +359,9 @@ Public Property Get StatusText() As String
 End Property
 
 Public Property Get Option_(ByVal eOption As WinHttpRequestOption) As Variant
+    If eOption < LBound(m_vOptions) Or eOption > UBound(m_vOptions) Then
+        Err.Raise ERROR_INVALID_PARAMETER, MODULE_NAME & ".Option_"
+    End If
     If IsObject(m_vOptions(eOption)) Then
         Set Option_ = m_vOptions(eOption)
     Else
@@ -363,6 +370,9 @@ Public Property Get Option_(ByVal eOption As WinHttpRequestOption) As Variant
 End Property
 
 Public Property Let Option_(ByVal eOption As WinHttpRequestOption, ByVal RHS As Variant)
+    If eOption < LBound(m_vOptions) Or eOption > UBound(m_vOptions) Then
+        Err.Raise ERROR_INVALID_PARAMETER, MODULE_NAME & ".Option_"
+    End If
     If IsObject(m_vOptions(eOption)) Then
         If eOption = WinHttpRequestOption_RootCA And Not IsObject(RHS) Then
             Dim oRootCa As New cTlsSocket
@@ -401,7 +411,7 @@ Private Property Get pvLocalFeatures() As UcsTlsLocalFeaturesEnum
             Or ucsTlsSupportTls11 * -((eProt And SecureProtocol_TLS1_1) <> 0) _
             Or ucsTlsSupportTls10 * -((eProt And SecureProtocol_TLS1) <> 0)
     End If
-    If m_vOptions(WinHttpRequestOption_SslErrorIgnoreFlags) <> 0 Then
+    If (m_vOptions(WinHttpRequestOption_SslErrorIgnoreFlags) And SslErrorFlag_Ignore_All) = SslErrorFlag_Ignore_All Then
         pvLocalFeatures = pvLocalFeatures Or ucsTlsIgnoreServerCertificateErrors
     End If
     If Not m_vOptions(WinHttpRequestOption_EnableCertificateRevocationCheck) Then
@@ -421,7 +431,20 @@ Public Sub Open_(ByVal Method As String, ByVal Url As String, Optional ByVal Asy
     
     On Error GoTo EH
     m_vLastError = Empty
+    Method = Trim$(Method)
+    If LenB(Method) = 0 Or pvContainsCrLf(Method) Or InStr(Method, " ") > 0 Or InStr(Method, vbTab) > 0 Then
+        pvSetError ERROR_INVALID_PARAMETER
+        GoTo QH
+    End If
+    If pvContainsCrLf(Url) Then
+        pvSetError ERROR_WINHTTP_INVALID_URL
+        GoTo QH
+    End If
     sEscaped = pvEscapeUrl(Url)
+    If pvContainsCrLf(sEscaped) Then
+        pvSetError ERROR_WINHTTP_INVALID_URL
+        GoTo QH
+    End If
     m_vOptions(WinHttpRequestOption_URL) = sEscaped
     If Not pvParseUrl(sEscaped, uParsed, "http") Or LenB(uParsed.Host) = 0 Then
         pvSetError ERROR_WINHTTP_INVALID_URL
@@ -438,7 +461,7 @@ Public Sub Open_(ByVal Method As String, ByVal Url As String, Optional ByVal Asy
     With m_uRequest
         If LenB(.CurrentProxy.Host) <> 0 And pvIsEqual(GetResponseHeader(HDR_PROXY_CONNECTION), STR_KEEP_ALIVE) And pvIsEqual(.Remote.Protocol, "http") Then
             '--- keep proxy connection alive
-        ElseIf LenB(.CurrentProxy.Host) = 0 And pvIsEqual(GetResponseHeader(HDR_CONNECTION), STR_KEEP_ALIVE) And pvIsEqual(pvFormatHost(.Remote), pvFormatHost(uParsed)) Then
+        ElseIf LenB(.CurrentProxy.Host) = 0 And pvIsEqual(GetResponseHeader(HDR_CONNECTION), STR_KEEP_ALIVE) And pvIsSameOrigin(.Remote, uParsed) Then
             '--- keep host connection alive
         Else
             m_oSocket.Close_
@@ -449,8 +472,8 @@ Public Sub Open_(ByVal Method As String, ByVal Url As String, Optional ByVal Asy
         .Async = IIf(Not IsMissing(Async), Async, False)
         .NumOfRedirects = 0
         '--- init headers
-        SetRequestHeader HDR_HOST, .Remote.Host
-        SetRequestHeader HDR_COOKIE, pvGetAllCookies(.Remote.Host, .Remote.Path)
+        SetRequestHeader HDR_HOST, pvFormatHostHeader(.Remote)
+        SetRequestHeader HDR_COOKIE, pvGetAllCookies(.Remote.Host, .Remote.Path, pvIsProtocolSecure(.Remote.Protocol))
         SetRequestHeader HDR_USER_AGENT, m_vOptions(WinHttpRequestOption_UserAgentString)
         If m_vOptions(WinHttpRequestOption_EnableHttp1_1) Then
             SetRequestHeader HDR_CONNECTION, STR_KEEP_ALIVE
@@ -482,8 +505,8 @@ Public Sub Send(Optional ByVal Body As Variant)
         ElseIf IsMissing(Body) Or IsEmpty(Body) Or IsNull(Body) Then
             Set .SendStream = Nothing
         ElseIf VarType(Body) = vbByte + vbArray Then
-            If UBound(Body) >= 0 Then
-                Set .SendStream = SHCreateMemStream(ByVal pvGetByteArrayPtr(Body), UBound(Body) + 1)
+            If UBound(Body) >= LBound(Body) Then
+                Set .SendStream = SHCreateMemStream(ByVal pvGetByteArrayPtr(Body), UBound(Body) - LBound(Body) + 1)
             Else
                 Set .SendStream = Nothing
             End If
@@ -501,7 +524,11 @@ Public Sub Send(Optional ByVal Body As Variant)
                     End If
                 End If
                 baData = pvToTextArray(CStr(Body), eCodePage)
-                Set .SendStream = SHCreateMemStream(baData(0), UBound(baData) + 1)
+                If UBound(baData) >= 0 Then
+                    Set .SendStream = SHCreateMemStream(baData(0), UBound(baData) + 1)
+                Else
+                    Set .SendStream = Nothing
+                End If
             Else
                 Set .SendStream = Nothing
             End If
@@ -514,14 +541,20 @@ Public Sub Send(Optional ByVal Body As Variant)
             SetRequestHeader HDR_CONTENT_LENGTH, IStream_GetSize(.SendStream)
         End If
         If LenB(.Remote.User) <> 0 Or LenB(.Remote.Pass) <> 0 Then
-            SetRequestHeader "Authorization", "Basic " & Replace(ToBase64Array( _
+            SetRequestHeader HDR_AUTHORIZATION, "Basic " & Replace(ToBase64Array( _
                 pvToTextArray(.Remote.User & ":" & .Remote.Pass, ucsScpAcp)), vbCrLf, vbNullString)
         End If
-        SetRequestHeader HDR_HOST, .Remote.Host
-        SetRequestHeader HDR_COOKIE, pvGetAllCookies(.Remote.Host, .Remote.Path)
+        SetRequestHeader HDR_HOST, pvFormatHostHeader(.Remote)
+        SetRequestHeader HDR_COOKIE, pvGetAllCookies(.Remote.Host, .Remote.Path, pvIsProtocolSecure(.Remote.Protocol))
         pvResetResponse m_uResponse
         '--- try to reuse socket if not closed (keep-alive)
         pvSetState ucsWaitResolve
+        If Not m_oSocket.IsClosed Then
+            If Not pvDrainKeepAlive() Then
+                m_oSocket.Close_
+                Set m_oSocket = pvCreateNewSocket
+            End If
+        End If
         If m_oSocket.IsClosed Then
             If Not m_oSocket.Create(SocketType:=ucsSckStream) Then
                 pvSetError m_oSocket.LastError, "m_oSocket.Create"
@@ -532,7 +565,6 @@ Public Sub Send(Optional ByVal Body As Variant)
                 GoTo QH
             End If
         Else
-            pvDrainKeepAlive
             m_oSocket.PostEvent ucsSfdWrite
         End If
         '--- handle synchronous mode
@@ -597,6 +629,9 @@ Public Sub SetTimeouts(ByVal ResolveTimeout As Long, ByVal ConnectTimeout As Lon
 End Sub
 
 Public Sub SetRequestHeader(ByVal Header As String, ByVal Value As String)
+    If LenB(Header) = 0 Or pvContainsCrLf(Header) Or InStr(Header, ":") > 0 Or pvContainsCrLf(Value) Then
+        Err.Raise ERROR_INVALID_PARAMETER, MODULE_NAME & ".SetRequestHeader"
+    End If
     With m_uRequest
         If LenB(Value) <> 0 Then
             .Headers.Item(Header) = Value
@@ -687,24 +722,30 @@ Public Sub SetProxy(ByVal ProxySetting As Long, Optional ByVal ProxyServer As Va
     Case HTTPREQUEST_PROXYSETTING_PROXY
         '--- comma/semicolon/whitespace separated list of [<scheme>=][<scheme>"://"]<server>[":"<port>]
         For Each vElem In Split(Replace(Replace(IIf(IsMissing(ProxyServer), vbNullString, ProxyServer), ";", " "), ",", " "))
-            vElem = Split(vElem, "=", Limit:=2)
-            If Not pvParseUrl(Trim$(vElem(UBound(vElem))), uParsed, "http") Or LenB(uParsed.Host) = 0 Then
-                pvSetError ERROR_WINHTTP_INVALID_URL
-                GoTo QH
+            If LenB(Trim$(vElem)) <> 0 Then
+                vElem = Split(vElem, "=", Limit:=2)
+                If UBound(vElem) < 0 Then
+                    pvSetError ERROR_WINHTTP_INVALID_URL
+                    GoTo QH
+                End If
+                If Not pvParseUrl(Trim$(vElem(UBound(vElem))), uParsed, "http") Or LenB(uParsed.Host) = 0 Then
+                    pvSetError ERROR_WINHTTP_INVALID_URL
+                    GoTo QH
+                End If
+                If Not pvIsProtocolSupported(uParsed.Protocol) Then
+                    pvSetError ERROR_WINHTTP_UNRECOGNIZED_SCHEME
+                    GoTo QH
+                End If
+                '--- keep proxy's target remote protocol in unused anchor member
+                uParsed.Anchor = IIf(UBound(vElem) > 0, Trim$(vElem(0)), vbNullString)
+                If lSize = 0 Then
+                    ReDim uProxyList(0 To lSize) As UcsParsedUrl
+                Else
+                    ReDim Preserve uProxyList(0 To lSize) As UcsParsedUrl
+                End If
+                uProxyList(lSize) = uParsed
+                lSize = lSize + 1
             End If
-            If Not pvIsProtocolSupported(uParsed.Protocol) Then
-                pvSetError ERROR_WINHTTP_UNRECOGNIZED_SCHEME
-                GoTo QH
-            End If
-            '--- keep proxy's target remote protocol in unused anchor member
-            uParsed.Anchor = IIf(UBound(vElem) > 0, Trim$(vElem(0)), vbNullString)
-            If lSize = 0 Then
-                ReDim uProxyList(0 To lSize) As UcsParsedUrl
-            Else
-                ReDim Preserve uProxyList(0 To lSize) As UcsParsedUrl
-            End If
-            uProxyList(lSize) = uParsed
-            lSize = lSize + 1
         Next
         vBypassList = Split(Replace(Replace(IIf(IsMissing(BypassList) Or IsEmpty(BypassList), "<local>", BypassList), ";", " "), ",", " "))
     Case Else
@@ -778,11 +819,14 @@ Private Function pvSendHeaders(uRequest As UcsRequestType) As Boolean
                 HDR_PROXY_AUTH & ": " & sProxyAuth, vbNullString) & HDR_DELIM, ucsScpAcp)
             pvSetState ucsWaitSendProxy
         Else
-            sRequestLine = .Remote.Path & .Remote.QueryString & .Remote.Anchor & " " & sHttpVersion
+            sRequestLine = .Remote.Path & .Remote.QueryString & " " & sHttpVersion
             If pvIsEqual(.Remote.Protocol, "http") And LenB(.CurrentProxy.Host) <> 0 Then
                 sRequestLine = pvFormatHost(.Remote) & sRequestLine
                 SetRequestHeader HDR_PROXY_AUTH, sProxyAuth
                 SetRequestHeader HDR_PROXY_CONNECTION, STR_KEEP_ALIVE
+            Else
+                SetRequestHeader HDR_PROXY_AUTH, vbNullString
+                SetRequestHeader HDR_PROXY_CONNECTION, vbNullString
             End If
             pvBufferWriteArray .SendBuffer, pvToTextArray( _
                 .Method & " " & sRequestLine & vbCrLf & _
@@ -868,13 +912,22 @@ Private Function pvRecvHeaders(baData() As Byte, uResponse As UcsResponseType, u
     Dim vElem           As Variant
     Dim uRedirect       As UcsParsedUrl
     Dim lIdx            As Long
+    Dim sLocation       As String
     Dim sEscaped        As String
+    Dim hResult         As Long
     
     On Error GoTo EH
     With uResponse
         pvBufferWriteArray .RecvBuffer, baData
-        lPos = InStrB(1, .RecvBuffer.Data, StrConv(HDR_DELIM, vbFromUnicode))
-        If lPos > 0 Then
+        Do
+            lPos = InStrB(1, .RecvBuffer.Data, StrConv(HDR_DELIM, vbFromUnicode))
+            If lPos = 0 Or lPos + sizeof_HDR_DELIM - 1 > .RecvBuffer.Size Then
+                If .RecvBuffer.Size > m_vOptions(WinHttpRequestOption_MaxResponseHeaderSize) Then
+                    pvSetError ERROR_WINHTTP_HEADER_SIZE_OVERFLOW, MODULE_NAME & "." & FUNC_NAME
+                    GoTo QH
+                End If
+                Exit Do
+            End If
             .AllHeaders = Left$(pvFromTextArray(.RecvBuffer.Data, ucsScpAcp), lPos - 1)
             '--- unfold headers
             If InStr(.AllHeaders, vbCrLf & " ") > 0 Or InStr(.AllHeaders, vbCrLf & vbTab) > 0 Then
@@ -882,53 +935,88 @@ Private Function pvRecvHeaders(baData() As Byte, uResponse As UcsResponseType, u
                 .AllHeaders = Replace(.AllHeaders, vbCrLf & vbTab, vbTab)
             End If
             vSplit = Split(.AllHeaders, vbCrLf)
+            If UBound(vSplit) < 0 Then
+                pvSetError ERROR_WINHTTP_INVALID_SERVER_RESPONSE, MODULE_NAME & "." & FUNC_NAME
+                GoTo QH
+            End If
+            If StrComp(Left$(vSplit(0), 5), "HTTP/", vbTextCompare) <> 0 Then
+                pvSetError ERROR_WINHTTP_INVALID_SERVER_RESPONSE, MODULE_NAME & "." & FUNC_NAME
+                GoTo QH
+            End If
             lIdx = 0
             For Each vElem In vSplit
                 vElem = Split(vElem, ":", Limit:=2)
-                vElem(0) = Trim$(vElem(0))
-                If UBound(vElem) > 0 Then
-                    vElem(1) = Trim$(vElem(1))
-                    If Not .Headers.Exists(vElem(0)) Then
-                        .Headers.Item(vElem(0)) = vElem(1)
+                If UBound(vElem) >= 0 Then
+                    vElem(0) = Trim$(vElem(0))
+                    If UBound(vElem) > 0 Then
+                        vElem(1) = Trim$(vElem(1))
+                        If Not .Headers.Exists(vElem(0)) Then
+                            .Headers.Item(vElem(0)) = vElem(1)
+                        End If
+                        If pvIsEqual(CStr(vElem(0)), HDR_SET_COOKIE) Then
+                            With pvParseHeaderAttribs(vElem(1))
+                                pvSetResponseCookie uRequest.Remote.Host, .Item("domain"), .Item("path"), .Item(0), .Exists("secure"), IIf(.Exists("max-age"), CStr(.Item("max-age")), vbNullString)
+                            End With
+                        End If
+                    Else
+                        .Headers.Item(lIdx) = vElem(0)
                     End If
-                    If pvIsEqual(CStr(vElem(0)), HDR_SET_COOKIE) Then
-                        With pvParseHeaderAttribs(vElem(1))
-                            SetCookie .Item("domain"), .Item("path"), .Item(0)
-                        End With
-                    End If
-                Else
-                    .Headers.Item(lIdx) = vElem(0)
                 End If
                 lIdx = lIdx + 1
             Next
             .Status = Val(Mid$(vSplit(0), 1 + sizeof_HTTP_VER + 1, sizeof_HTTP_STATUS))
             .StatusText = Mid$(vSplit(0), 1 + sizeof_HTTP_VER + 1 + sizeof_HTTP_STATUS + 1)
             Select Case .Status
-            Case 0
+            Case Is < 100, Is > 599
                 pvSetError ERROR_WINHTTP_INVALID_SERVER_RESPONSE, MODULE_NAME & "." & FUNC_NAME
                 GoTo QH
-            Case 300 To 399
-                If Not m_vOptions(WinHttpRequestOption_EnableRedirects) Or Not .Headers.Exists(HDR_LOCATION) Then
+            Case 100 To 199
+                If m_eState = ucsWaitRecvProxy Or .Status = 101 Then
                     GoTo TryDownload
                 End If
-                sEscaped = pvEscapeUrl(.Headers.Item(HDR_LOCATION))
-                m_vOptions(WinHttpRequestOption_URL) = sEscaped
-                #If ImplUseDebugLog Then
-                    DebugLog MODULE_NAME, FUNC_NAME, "Redirecting to " & sEscaped
-                #End If
+                '--- discard interim 1xx response headers and continue reading final response
+                lPos = lPos + sizeof_HDR_DELIM - 1
+                If .RecvBuffer.Size > lPos Then
+                    Call CopyMemory(.RecvBuffer.Data(0), .RecvBuffer.Data(lPos), .RecvBuffer.Size - lPos)
+                    .RecvBuffer.Size = .RecvBuffer.Size - lPos
+                Else
+                    .RecvBuffer.Size = 0
+                    Erase .RecvBuffer.Data
+                End If
+                .Status = 0
+                .StatusText = vbNullString
+                .AllHeaders = vbNullString
+                .Headers.RemoveAll
+            Case 301, 302, 303, 307, 308
+                If m_eState = ucsWaitRecvProxy Or Not m_vOptions(WinHttpRequestOption_EnableRedirects) Or Not .Headers.Exists(HDR_LOCATION) Then
+                    GoTo TryDownload
+                End If
+                sLocation = Trim$(.Headers.Item(HDR_LOCATION))
+                If LenB(sLocation) = 0 Or pvContainsCrLf(sLocation) Then
+                    pvSetError ERROR_WINHTTP_INVALID_URL, MODULE_NAME & "." & FUNC_NAME
+                    GoTo QH
+                End If
                 With uRequest
                     .NumOfRedirects = .NumOfRedirects + 1
                     If .NumOfRedirects > m_vOptions(WinHttpRequestOption_MaxAutomaticRedirects) Then
                         GoTo TryDownload
                     End If
-                    If Not pvParseUrl(sEscaped, uRedirect, .Remote.Protocol) Then
+                    sLocation = pvResolveRedirectUrl(sLocation, .Remote)
+                    sEscaped = pvEscapeUrl(sLocation)
+                    If pvContainsCrLf(sEscaped) Then
                         pvSetError ERROR_WINHTTP_INVALID_URL, MODULE_NAME & "." & FUNC_NAME
                         GoTo QH
                     End If
-                    If LenB(uRedirect.Host) = 0 Then
-                        uRedirect.Protocol = .Remote.Protocol
-                        uRedirect.Host = .Remote.Host
-                        uRedirect.Port = .Remote.Port
+                    #If ImplUseDebugLog Then
+                        DebugLog MODULE_NAME, FUNC_NAME, "Redirecting to " & sEscaped
+                    #End If
+                    If Not pvParseUrl(sEscaped, uRedirect, .Remote.Protocol) Or LenB(uRedirect.Host) = 0 Then
+                        pvSetError ERROR_WINHTTP_INVALID_URL, MODULE_NAME & "." & FUNC_NAME
+                        GoTo QH
+                    End If
+                    If m_vOptions(WinHttpRequestOption_RejectUserpwd) Then
+                        uRedirect.User = vbNullString
+                        uRedirect.Pass = vbNullString
                     End If
                     If Not pvIsProtocolSupported(uRedirect.Protocol) Then
                         pvSetError ERROR_WINHTTP_UNRECOGNIZED_SCHEME, MODULE_NAME & "." & FUNC_NAME
@@ -939,9 +1027,29 @@ Private Function pvRecvHeaders(baData() As Byte, uResponse As UcsResponseType, u
                             GoTo TryDownload
                         End If
                     End If
+                    m_vOptions(WinHttpRequestOption_URL) = sEscaped
+                    If Not pvIsSameOrigin(.Remote, uRedirect) Then
+                        SetRequestHeader HDR_AUTHORIZATION, vbNullString
+                    ElseIf LenB(uRedirect.User) = 0 And LenB(uRedirect.Pass) = 0 Then
+                        uRedirect.User = .Remote.User
+                        uRedirect.Pass = .Remote.Pass
+                    End If
+                    If (uResponse.Status = 301 Or uResponse.Status = 302) And .Method = "POST" _
+                            Or uResponse.Status = 303 And .Method <> "GET" And .Method <> "HEAD" Then
+                        .Method = "GET"
+                        Set .SendStream = Nothing
+                        SetRequestHeader HDR_CONTENT_LENGTH, vbNullString
+                        SetRequestHeader HDR_CONTENT_TYPE, vbNullString
+                    ElseIf Not .SendStream Is Nothing Then
+                        hResult = IStream_Seek(.SendStream, 0, STREAM_SEEK_SET)
+                        If hResult < 0 Then
+                            pvSetError hResult, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "IStream_Seek(STREAM_SEEK_SET)"
+                            GoTo QH
+                        End If
+                    End If
                     If LenB(.CurrentProxy.Host) <> 0 And pvIsEqual(GetResponseHeader(HDR_PROXY_CONNECTION), STR_KEEP_ALIVE) And pvIsEqual(.Remote.Protocol, "http") Then
                         '--- keep proxy connection alive
-                    ElseIf LenB(.CurrentProxy.Host) = 0 And pvIsEqual(GetResponseHeader(HDR_CONNECTION), STR_KEEP_ALIVE) And pvIsEqual(pvFormatHost(.Remote), pvFormatHost(uRedirect)) Then
+                    ElseIf LenB(.CurrentProxy.Host) = 0 And pvIsEqual(GetResponseHeader(HDR_CONNECTION), STR_KEEP_ALIVE) And pvIsSameOrigin(.Remote, uRedirect) Then
                         '--- keep host connection alive
                     Else
                         m_oSocket.Close_
@@ -949,11 +1057,21 @@ Private Function pvRecvHeaders(baData() As Byte, uResponse As UcsResponseType, u
                     End If
                     .Remote = uRedirect
                     '--- prepare headers
-                    SetRequestHeader HDR_HOST, .Remote.Host
-                    SetRequestHeader HDR_COOKIE, pvGetAllCookies(.Remote.Host, .Remote.Path)
+                    If LenB(.Remote.User) <> 0 Or LenB(.Remote.Pass) <> 0 Then
+                        SetRequestHeader HDR_AUTHORIZATION, "Basic " & Replace(ToBase64Array( _
+                            pvToTextArray(.Remote.User & ":" & .Remote.Pass, ucsScpAcp)), vbCrLf, vbNullString)
+                    End If
+                    SetRequestHeader HDR_HOST, pvFormatHostHeader(.Remote)
+                    SetRequestHeader HDR_COOKIE, pvGetAllCookies(.Remote.Host, .Remote.Path, pvIsProtocolSecure(.Remote.Protocol))
                     pvResetResponse uResponse
                     '--- try to reuse socket if not closed (keep-alive)
                     pvSetState ucsWaitResolve
+                    If Not m_oSocket.IsClosed Then
+                        If Not pvDrainKeepAlive() Then
+                            m_oSocket.Close_
+                            Set m_oSocket = pvCreateNewSocket
+                        End If
+                    End If
                     If m_oSocket.IsClosed Then
                         If Not m_oSocket.Create(SocketType:=ucsSckStream) Then
                             pvSetError m_oSocket.LastError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "m_oSocket.Create"
@@ -964,16 +1082,17 @@ Private Function pvRecvHeaders(baData() As Byte, uResponse As UcsResponseType, u
                             GoTo QH
                         End If
                     Else
-                        pvDrainKeepAlive
                         m_oSocket.PostEvent ucsSfdWrite
                     End If
                 End With
+                Exit Do
             Case Else
 TryDownload:
                 If m_eState = ucsWaitRecvProxy Then
                     If .Status >= 200 And .Status <= 299 Then
                         #If ImplUseTls Then
                             If pvIsProtocolSecure(uRequest.Remote.Protocol) Then
+                                Dim oRootCa As cTlsSocket
                                 If pvIsProtocolSecure(uRequest.CurrentProxy.Protocol) Then
                                     Dim oBaseSocket As cTlsSocket
                                     Set oBaseSocket = m_oSocket
@@ -981,11 +1100,18 @@ TryDownload:
                                     Set m_oSocket.Socket = oBaseSocket
                                     Set oBaseSocket.CallbackWeakRef = m_oSocket
                                 End If
-                                m_oSocket.StartTls uRequest.Remote.Host, pvLocalFeatures
+                                Set oRootCa = m_vOptions(WinHttpRequestOption_RootCA)
+                                If Not m_oSocket.StartTls(uRequest.Remote.Host, pvLocalFeatures, RootCa:=oRootCa) Then
+                                    pvSetError m_oSocket.LastError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "m_oSocket.StartTls"
+                                    GoTo QH
+                                End If
                             End If
                         #End If
                         pvResetResponse uResponse
                         pvSendHeaders uRequest
+                    Else
+                        pvSetError ERROR_WINHTTP_INVALID_SERVER_RESPONSE, MODULE_NAME & "." & FUNC_NAME, "Proxy CONNECT failed: " & .Status & " " & .StatusText
+                        GoTo QH
                     End If
                 Else
                     Set uRequest.SendStream = Nothing
@@ -1013,14 +1139,13 @@ TryDownload:
                     End If
                     RaiseEvent OnResponseStart(.Status, GetResponseHeader(HDR_CONTENT_TYPE))
                     .RecvBuffer.Size = 0
+                    Erase .RecvBuffer.Data
                     Set .RecvStream = SHCreateMemStream(ByVal 0, 0)
                     .Text = vbNullChar
                 End If
+                Exit Do
             End Select
-        ElseIf .RecvBuffer.Size > m_vOptions(WinHttpRequestOption_MaxResponseHeaderSize) Then
-            pvSetError ERROR_WINHTTP_HEADER_SIZE_OVERFLOW, MODULE_NAME & "." & FUNC_NAME
-            GoTo QH
-        End If
+        Loop
     End With
     '--- success
     pvRecvHeaders = True
@@ -1034,7 +1159,7 @@ Private Function pvRecvBody(baData() As Byte, uResponse As UcsResponseType, Opti
     Const FUNC_NAME     As String = "pvRecvBody"
     Dim hResult         As Long
     Dim baTemp()        As Byte
-    Dim lPos            As Long
+    Dim lConsumed       As Long
     Dim lSize           As Long
     Dim lIdx            As Long
     Dim uChunk          As UcsBuffer
@@ -1045,11 +1170,14 @@ Private Function pvRecvBody(baData() As Byte, uResponse As UcsResponseType, Opti
         If UBound(baData) >= 0 Then
             If pvIsEqual(.TransferEncoding, "chunked") Then
                 pvBufferWriteArray .ChunksBuffer, baData
-                pvParseChunks .ChunksBuffer, .TransferChunks, lSize
+                If Not pvParseChunks(.ChunksBuffer, .TransferChunks, lSize, lConsumed) Then
+                    pvSetError ERROR_WINHTTP_INVALID_SERVER_RESPONSE, MODULE_NAME & "." & FUNC_NAME
+                    GoTo QH
+                End If
                 For lIdx = 0 To lSize - 1
                     uChunk = .TransferChunks(lIdx)
-                    lPos = uChunk.Pos + uChunk.Size
                     If uChunk.Size = 0 Then
+                        .ChunkedDone = True
                         pvSetState ucsIdle
                         Flush = True
                         Exit For
@@ -1060,13 +1188,14 @@ Private Function pvRecvBody(baData() As Byte, uResponse As UcsResponseType, Opti
                     RaiseEvent OnResponseDataAvailable(baTemp)
                     pvBufferWriteArray .RecvBuffer, baTemp
                 Next
-                If lPos > 0 Then
-                    lSize = .ChunksBuffer.Size - lPos
+                If lConsumed > 0 Then
+                    lSize = .ChunksBuffer.Size - lConsumed
                     If lSize > 0 Then
-                        Call CopyMemory(.ChunksBuffer.Data(0), .ChunksBuffer.Data(lPos), lSize)
+                        Call CopyMemory(.ChunksBuffer.Data(0), .ChunksBuffer.Data(lConsumed), lSize)
                         .ChunksBuffer.Size = lSize
                     Else
                         .ChunksBuffer.Size = 0
+                        Erase .ChunksBuffer.Data
                     End If
                 End If
             Else
@@ -1089,6 +1218,7 @@ Private Function pvRecvBody(baData() As Byte, uResponse As UcsResponseType, Opti
                 End If
                 hResult = IStream_Write(.RecvStream, .RecvBuffer.Data)
                 .RecvBuffer.Size = 0
+                Erase .RecvBuffer.Data
                 If hResult = E_INSUFFICIENTMEMORY Then
                     Set .RecvStream = Nothing
                 ElseIf hResult < 0 Then
@@ -1102,11 +1232,13 @@ Private Function pvRecvBody(baData() As Byte, uResponse As UcsResponseType, Opti
                 hResult = IStream_Seek(.RecvStream, 0, STREAM_SEEK_SET)
                 If hResult < 0 Then
                     pvSetError hResult, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "IStream_Seek(STREAM_SEEK_SET)"
+                    GoTo QH
                 End If
-                If pvUngzipStream(.RecvStream, pOutput) Then
-                    Set .RecvStream = pOutput
-                    .ContentEncoding = vbNullString
+                If Not pvUngzipStream(.RecvStream, pOutput) Then
+                    GoTo QH
                 End If
+                Set .RecvStream = pOutput
+                .ContentEncoding = vbNullString
             End If
             RaiseEvent OnResponseFinished
         End If
@@ -1256,14 +1388,13 @@ End Function
 Private Function pvMatchRemote(uRemote As UcsParsedUrl, sBypass As String) As Boolean
     Dim sHost           As String
     
+    If LenB(sBypass) = 0 Then
+        Exit Function
+    End If
     If sBypass = "<local>" Then
         If InStr(uRemote.Host, ".") = 0 Then
             pvMatchRemote = True
-        ElseIf uRemote.Host Like "192.168.*.*" Then
-            pvMatchRemote = True
-        ElseIf uRemote.Host Like "172.*.*.*" Then
-            pvMatchRemote = True
-        ElseIf uRemote.Host Like "10.*.*.*" Then
+        ElseIf pvIsPrivateIpv4(uRemote.Host) Then
             pvMatchRemote = True
         End If
     Else
@@ -1280,6 +1411,43 @@ Private Function pvMatchRemote(uRemote As UcsParsedUrl, sBypass As String) As Bo
     End If
 End Function
 
+Private Function pvIsPrivateIpv4(sHost As String) As Boolean
+    Dim vOctets         As Variant
+    Dim lIdx            As Long
+    Dim aVal(0 To 3)    As Long
+    Dim sPart           As String
+    Dim lChar           As Long
+    
+    vOctets = Split(sHost, ".")
+    If UBound(vOctets) <> 3 Then
+        Exit Function
+    End If
+    For lIdx = 0 To 3
+        sPart = CStr(vOctets(lIdx))
+        If Len(sPart) = 0 Or Len(sPart) > 3 Then
+            Exit Function
+        End If
+        For lChar = 1 To Len(sPart)
+            If Asc(Mid$(sPart, lChar, 1)) < 48 Or Asc(Mid$(sPart, lChar, 1)) > 57 Then
+                Exit Function
+            End If
+        Next
+        aVal(lIdx) = CLng(sPart)
+        If aVal(lIdx) > 255 Then
+            Exit Function
+        End If
+    Next
+    If aVal(0) = 10 Or aVal(0) = 127 Then
+        pvIsPrivateIpv4 = True
+    ElseIf aVal(0) = 192 And aVal(1) = 168 Then
+        pvIsPrivateIpv4 = True
+    ElseIf aVal(0) = 172 And aVal(1) >= 16 And aVal(1) <= 31 Then
+        pvIsPrivateIpv4 = True
+    ElseIf aVal(0) = 169 And aVal(1) = 254 Then
+        pvIsPrivateIpv4 = True
+    End If
+End Function
+
 Private Function pvIsProtocolSupported(sProtocol As String) As Boolean
     #If ImplUseTls Then
         pvIsProtocolSupported = (pvIsEqual(sProtocol, "http") Or pvIsEqual(sProtocol, "https"))
@@ -1292,30 +1460,155 @@ Private Function pvIsProtocolSecure(sProtocol As String) As Boolean
     pvIsProtocolSecure = pvIsEqual(sProtocol, "https")
 End Function
 
-Private Function pvFormatHost(uRemote As UcsParsedUrl) As String
-    If LenB(uRemote.Host) <> 0 Then
-        pvFormatHost = uRemote.Protocol & "://" & uRemote.Host & IIf(LenB(uRemote.UserPort) <> 0, ":" & uRemote.UserPort, vbNullString)
+Private Function pvContainsCrLf(sText As String) As Boolean
+    pvContainsCrLf = (InStr(sText, vbCr) > 0 Or InStr(sText, vbLf) > 0 Or InStr(sText, vbNullChar) > 0)
+End Function
+
+Private Function pvIsSameOrigin(uFirst As UcsParsedUrl, uSecond As UcsParsedUrl) As Boolean
+    pvIsSameOrigin = pvIsEqual(uFirst.Protocol, uSecond.Protocol) And _
+        pvIsEqual(uFirst.Host, uSecond.Host) And _
+        uFirst.Port = uSecond.Port
+End Function
+
+Private Function pvFormatHostHeader(uRemote As UcsParsedUrl) As String
+    Dim lDefPort        As Long
+    
+    lDefPort = IIf(pvIsProtocolSecure(uRemote.Protocol), 443, 80)
+    If uRemote.Port <> 0 And uRemote.Port <> lDefPort Then
+        pvFormatHostHeader = uRemote.Host & ":" & uRemote.Port
+    Else
+        pvFormatHostHeader = uRemote.Host
     End If
 End Function
 
-Private Sub pvDrainKeepAlive()
+Private Function pvFormatHost(uRemote As UcsParsedUrl) As String
+    If LenB(uRemote.Host) <> 0 Then
+        pvFormatHost = uRemote.Protocol & "://" & pvFormatHostHeader(uRemote)
+    End If
+End Function
+
+Private Function pvResolveRedirectUrl(sLocation As String, uBase As UcsParsedUrl) As String
+    Dim lIdx            As Long
+    Dim sCh             As String
+    Dim sBaseOrigin     As String
+    Dim sBaseDir        As String
+    Dim lSlash          As Long
+    
+    sLocation = Trim$(sLocation)
+    If LenB(sLocation) = 0 Then
+        Exit Function
+    End If
+    sBaseOrigin = pvFormatHost(uBase)
+    If Left$(sLocation, 2) = "//" Then
+        pvResolveRedirectUrl = uBase.Protocol & ":" & sLocation
+        Exit Function
+    End If
+    '--- check for explicit scheme before any /, ?, #
+    For lIdx = 1 To Len(sLocation)
+        sCh = Mid$(sLocation, lIdx, 1)
+        If sCh = ":" Then
+            If lIdx > 1 Then
+                pvResolveRedirectUrl = sLocation
+                Exit Function
+            End If
+            Exit For
+        ElseIf sCh = "/" Or sCh = "?" Or sCh = "#" Then
+            Exit For
+        End If
+    Next
+    Select Case Left$(sLocation, 1)
+    Case "/"
+        pvResolveRedirectUrl = sBaseOrigin & pvNormalizeUrlPath(sLocation)
+    Case "?"
+        pvResolveRedirectUrl = sBaseOrigin & uBase.Path & sLocation
+    Case "#"
+        pvResolveRedirectUrl = sBaseOrigin & uBase.Path & uBase.QueryString & sLocation
+    Case Else
+        lSlash = InStrRev(uBase.Path, "/")
+        If lSlash > 0 Then
+            sBaseDir = Left$(uBase.Path, lSlash)
+        Else
+            sBaseDir = "/"
+        End If
+        pvResolveRedirectUrl = sBaseOrigin & pvNormalizeUrlPath(sBaseDir & sLocation)
+    End Select
+End Function
+
+Private Function pvNormalizeUrlPath(sPathWithSuffix As String) As String
+    Dim lQPos           As Long
+    Dim lHPos           As Long
+    Dim lSplitPos       As Long
+    Dim sPath           As String
+    Dim sSuffix         As String
+    Dim vParts          As Variant
+    Dim aStack()        As String
+    Dim lTop            As Long
+    Dim lIdx            As Long
+    Dim sSeg            As String
+    Dim bTrailingSlash  As Boolean
+    
+    lQPos = InStr(sPathWithSuffix, "?")
+    lHPos = InStr(sPathWithSuffix, "#")
+    If lQPos > 0 And (lHPos = 0 Or lQPos < lHPos) Then
+        lSplitPos = lQPos
+    ElseIf lHPos > 0 Then
+        lSplitPos = lHPos
+    End If
+    If lSplitPos > 0 Then
+        sPath = Left$(sPathWithSuffix, lSplitPos - 1)
+        sSuffix = Mid$(sPathWithSuffix, lSplitPos)
+    Else
+        sPath = sPathWithSuffix
+    End If
+    bTrailingSlash = (Right$(sPath, 1) = "/" Or Right$(sPath, 2) = "/." Or Right$(sPath, 3) = "/..")
+    vParts = Split(sPath, "/")
+    ReDim aStack(0 To UBound(vParts) + 1) As String
+    For lIdx = 0 To UBound(vParts)
+        sSeg = CStr(vParts(lIdx))
+        Select Case sSeg
+        Case vbNullString, "."
+            '--- skip
+        Case ".."
+            If lTop > 0 Then
+                lTop = lTop - 1
+            End If
+        Case Else
+            aStack(lTop) = sSeg
+            lTop = lTop + 1
+        End Select
+    Next
+    If lTop = 0 Then
+        pvNormalizeUrlPath = "/" & sSuffix
+    Else
+        ReDim Preserve aStack(0 To lTop - 1) As String
+        pvNormalizeUrlPath = "/" & Join(aStack, "/") & IIf(bTrailingSlash, "/", vbNullString) & sSuffix
+    End If
+End Function
+
+Private Function pvDrainKeepAlive() As Boolean
     Dim baData()        As Byte
     Dim lTotal          As Long
+    Dim lMaxDrain       As Long
     
-    With pvGetBaseSocket
+    lMaxDrain = m_vOptions(WinHttpRequestOption_MaxResponseDrainSize)
+    With m_oSocket
         .ReceiveArray baData
         lTotal = pvArraySize(baData)
         If lTotal > 0 Then
-            Do While lTotal < m_vOptions(WinHttpRequestOption_MaxResponseDrainSize)
+            Do While lTotal < lMaxDrain
                 If Not .SyncWaitForEvent(100, ucsSfdRead) Then
                     Exit Do
                 End If
                 .ReceiveArray baData
+                If pvArraySize(baData) = 0 Then
+                    Exit Do
+                End If
                 lTotal = lTotal + pvArraySize(baData)
             Loop
         End If
     End With
-End Sub
+    pvDrainKeepAlive = (lTotal < lMaxDrain)
+End Function
 
 Private Function pvWaitForState(ByVal eState As UcsStateEnum, ByVal Timeout As Long) As Boolean
     Const WSAEWOULDBLOCK As Long = 10035
@@ -1323,8 +1616,9 @@ Private Function pvWaitForState(ByVal eState As UcsStateEnum, ByVal Timeout As L
     Dim lRemaining      As Long
     
     dblTimerEx = TimerEx
+    lRemaining = -1
     Do While m_eState <> ucsIdle And m_eState <= eState
-        If Timeout >= 0 Then
+        If Timeout > 0 Then
             lRemaining = Timeout - Int((TimerEx - dblTimerEx) * 1000)
             If lRemaining <= 0 Then
                 pvSetError ERROR_WINHTTP_TIMEOUT
@@ -1368,9 +1662,12 @@ Private Sub pvResetResponse(uResponse As UcsResponseType)
         .BytesProgress = 0
         .ContentLength = -1
         .TransferEncoding = vbNullString
+        .ChunkedDone = False
         .ContentEncoding = vbNullString
         .RecvBuffer.Size = 0
+        Erase .RecvBuffer.Data
         .ChunksBuffer.Size = 0
+        Erase .ChunksBuffer.Data
         Set .RecvStream = Nothing
         .Text = vbNullChar
     End With
@@ -1420,51 +1717,125 @@ EH:
     PrintError FUNC_NAME
 End Function
 
-Private Sub pvParseChunks(uBuffer As UcsBuffer, aOutput() As UcsBuffer, lOutSize As Long)
+Private Function pvParseChunks(uBuffer As UcsBuffer, aOutput() As UcsBuffer, lOutSize As Long, lConsumed As Long) As Boolean
     Const FUNC_NAME     As String = "pvParseChunks"
     Const sizeof_CrLf   As Long = 2
+    Const MAX_CHUNK_LINE As Long = 4096
     Dim lPtr            As Long
     Dim lStart          As Long
     Dim lPos            As Long
+    Dim lDataPos        As Long
+    Dim lTrailerEnd     As Long
     Dim sTemp           As String
+    Dim lSemi           As Long
+    Dim lCharIdx        As Long
+    Dim lChar           As Long
     Dim lSize           As Long
     
     On Error GoTo EH
+    lOutSize = 0
+    lConsumed = 0
+    If uBuffer.Size <= 0 Then
+        pvParseChunks = True
+        Exit Function
+    End If
     Call CopyMemory(lPtr, ByVal ArrPtr(aOutput), 4)
     If lPtr = 0 Then
         ReDim aOutput(0 To 7) As UcsBuffer
     End If
     lStart = 1
-    lPos = InStrB(lStart, uBuffer.Data, StrConv(vbCrLf, vbFromUnicode))
-    If lPos = 1 Then
-        lStart = 3
+    Do
         lPos = InStrB(lStart, uBuffer.Data, StrConv(vbCrLf, vbFromUnicode))
-    End If
-    Do While lPos > 0 And lPos < uBuffer.Size
+        If lPos = 0 Or lPos + sizeof_CrLf - 1 > uBuffer.Size Then
+            If uBuffer.Size - (lStart - 1) > MAX_CHUNK_LINE Then
+                GoTo QH
+            End If
+            Exit Do
+        End If
+        If lPos <= lStart Then
+            GoTo QH
+        End If
         sTemp = String$(lPos - lStart, 0)
         Call CopyMemory(ByVal sTemp, uBuffer.Data(lStart - 1), Len(sTemp))
-        lSize = Val("&H" & sTemp & "&")
-        If lPos + sizeof_CrLf + lSize > uBuffer.Size Then
+        lSemi = InStr(sTemp, ";")
+        If lSemi > 0 Then
+            sTemp = Left$(sTemp, lSemi - 1)
+        End If
+        sTemp = Trim$(sTemp)
+        Do While Len(sTemp) > 1 And Left$(sTemp, 1) = "0"
+            sTemp = Mid$(sTemp, 2)
+        Loop
+        If Len(sTemp) = 0 Or Len(sTemp) > 7 Then
+            GoTo QH
+        End If
+        lSize = 0
+        For lCharIdx = 1 To Len(sTemp)
+            lChar = Asc(Mid$(sTemp, lCharIdx, 1))
+            Select Case lChar
+            Case 48 To 57
+                lSize = lSize * 16 + (lChar - 48)
+            Case 65 To 70
+                lSize = lSize * 16 + (lChar - 55)
+            Case 97 To 102
+                lSize = lSize * 16 + (lChar - 87)
+            Case Else
+                GoTo QH
+            End Select
+        Next
+        lDataPos = lPos + sizeof_CrLf - 1
+        If lSize = 0 Then
+            If lDataPos + sizeof_CrLf > uBuffer.Size Then
+                Exit Do
+            End If
+            If uBuffer.Data(lDataPos) = 13 And uBuffer.Data(lDataPos + 1) = 10 Then
+                lConsumed = lDataPos + sizeof_CrLf
+            Else
+                lTrailerEnd = InStrB(lDataPos + 1, uBuffer.Data, StrConv(HDR_DELIM, vbFromUnicode))
+                If lTrailerEnd = 0 Or lTrailerEnd + 3 > uBuffer.Size Then
+                    If uBuffer.Size - lDataPos > m_vOptions(WinHttpRequestOption_MaxResponseHeaderSize) Then
+                        GoTo QH
+                    End If
+                    Exit Do
+                End If
+                lConsumed = lTrailerEnd + 3
+            End If
+            If UBound(aOutput) < lOutSize Then
+                ReDim Preserve aOutput(0 To 2 * UBound(aOutput) + 1) As UcsBuffer
+            End If
+            With aOutput(lOutSize)
+                .Pos = lDataPos
+                .Size = 0
+            End With
+            lOutSize = lOutSize + 1
             Exit Do
+        End If
+        If lSize > uBuffer.Size - lDataPos - sizeof_CrLf Then
+            Exit Do
+        End If
+        If uBuffer.Data(lDataPos + lSize) <> 13 Or uBuffer.Data(lDataPos + lSize + 1) <> 10 Then
+            GoTo QH
         End If
         If UBound(aOutput) < lOutSize Then
             ReDim Preserve aOutput(0 To 2 * UBound(aOutput) + 1) As UcsBuffer
         End If
         With aOutput(lOutSize)
-            .Pos = lPos + sizeof_CrLf - 1
+            .Pos = lDataPos
             .Size = lSize
         End With
         lOutSize = lOutSize + 1
-        If lSize = 0 Then
+        lConsumed = lDataPos + lSize + sizeof_CrLf
+        lStart = lConsumed + 1
+        If lStart > uBuffer.Size Then
             Exit Do
         End If
-        lStart = lPos + sizeof_CrLf + lSize + sizeof_CrLf
-        lPos = InStrB(lStart, uBuffer.Data, StrConv(vbCrLf, vbFromUnicode))
     Loop
-    Exit Sub
+    '--- success
+    pvParseChunks = True
+QH:
+    Exit Function
 EH:
     PrintError FUNC_NAME
-End Sub
+End Function
 
 Private Function pvParseUrl(sUrl As String, uParsed As UcsParsedUrl, Optional DefProtocol As String) As Boolean
     Const STR_PATTERN   As String = "^(?:(?:([^:/?#]+):)?//)?(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\[[^\]]*\]|[A-Za-z0-9_.-]*)(?::([0-9]+))?(/[^?#]*)?(\?[^#]*)?(#.*)?$"
@@ -1504,29 +1875,67 @@ Private Function pvParseUrl(sUrl As String, uParsed As UcsParsedUrl, Optional De
 End Function
 
 Private Function pvParseHeaderAttribs(ByVal sHeader As String) As Object
-    Const STR_PATTERN   As String = "^ *((?:""([^""]*)""|([^=;""]*))(?: *= *(?:""([^""]*)""|([^;]*)))?) *(?:;(.*))?$"
-    Dim aMatches()      As String
+    Dim lLen            As Long
+    Dim lStart          As Long
+    Dim lPos            As Long
+    Dim bInQuotes       As Boolean
+    Dim sCh             As String
+    Dim sToken          As String
+    Dim lEqPos          As Long
+    Dim lScan           As Long
     Dim sKey            As String
     Dim sValue          As String
     Dim lIdx            As Long
     
     Set pvParseHeaderAttribs = CreateObject("Scripting.Dictionary")
     pvParseHeaderAttribs.CompareMode = vbTextCompare
-    Do While LenB(sHeader) <> 0
-        If Not pvRegExpExec(sHeader, STR_PATTERN, aMatches) Then
-            pvParseHeaderAttribs.Item(lIdx) = Trim$(sHeader)
-            Exit Do
-        End If
-        pvParseHeaderAttribs.Item(lIdx) = Trim$(aMatches(0))
-        If LenB(Trim$(aMatches(0))) <> 0 Then
-            sKey = Trim$(aMatches(1) & aMatches(2))
-            sValue = Trim$(aMatches(3) & aMatches(4))
-            If Not pvParseHeaderAttribs.Exists(sKey) Then
+    lLen = Len(sHeader)
+    lStart = 1
+    Do While lStart <= lLen
+        bInQuotes = False
+        lPos = lStart
+        Do While lPos <= lLen
+            sCh = Mid$(sHeader, lPos, 1)
+            If sCh = """" Then
+                bInQuotes = Not bInQuotes
+            ElseIf sCh = ";" And Not bInQuotes Then
+                Exit Do
+            End If
+            lPos = lPos + 1
+        Loop
+        sToken = Trim$(Mid$(sHeader, lStart, lPos - lStart))
+        pvParseHeaderAttribs.Item(lIdx) = sToken
+        If LenB(sToken) <> 0 Then
+            lEqPos = 0
+            bInQuotes = False
+            For lScan = 1 To Len(sToken)
+                sCh = Mid$(sToken, lScan, 1)
+                If sCh = """" Then
+                    bInQuotes = Not bInQuotes
+                ElseIf sCh = "=" And Not bInQuotes Then
+                    lEqPos = lScan
+                    Exit For
+                End If
+            Next
+            If lEqPos > 0 Then
+                sKey = Trim$(Left$(sToken, lEqPos - 1))
+                sValue = Trim$(Mid$(sToken, lEqPos + 1))
+            Else
+                sKey = sToken
+                sValue = vbNullString
+            End If
+            If Len(sKey) >= 2 And Left$(sKey, 1) = """" And Right$(sKey, 1) = """" Then
+                sKey = Mid$(sKey, 2, Len(sKey) - 2)
+            End If
+            If Len(sValue) >= 2 And Left$(sValue, 1) = """" And Right$(sValue, 1) = """" Then
+                sValue = Mid$(sValue, 2, Len(sValue) - 2)
+            End If
+            If LenB(sKey) <> 0 And Not pvParseHeaderAttribs.Exists(sKey) Then
                 pvParseHeaderAttribs.Item(sKey) = sValue
             End If
         End If
         lIdx = lIdx + 1
-        sHeader = aMatches(5)
+        lStart = lPos + 1
     Loop
 End Function
 
@@ -1831,9 +2240,9 @@ Private Function pvMapCharset(sCharset As String) As UcsAsyncSocketCodePageEnum
     Case "iso-8859-13"
         pvMapCharset = 28603
     Case "iso-8859-15", "latin-9"
-        pvMapCharset = 28603
-    Case "koi8-r"
         pvMapCharset = 28605
+    Case "koi8-r"
+        pvMapCharset = 20866
     Case "koi8-u"
         pvMapCharset = 21866
     Case "us-ascii"
@@ -1938,38 +2347,48 @@ Private Function pvUngzipStream(pInput As IUnknown, pOutput As IUnknown) As Bool
     Dim baData()        As Byte
     Dim hArchive        As Long
     Dim lSize           As Long
+    Dim lTotalSize      As Long
     Dim lResult         As Long
     Dim lReaderPfn      As Long
-    Dim uReaderThunk    As UcsRedirectReaderThunk
+    Dim lThunkPtr       As Long
     Dim hResult         As Long
         
     On Error GoTo EH
     ReDim m_uResponse.ContentData(0 To BUFF_SIZE - 1) As Byte
     hArchive = archive_read_new()
     If hArchive = 0 Then
+        pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "archive_read_new", "Decompression init failed"
         GoTo QH
     End If
     lResult = archive_read_support_filter_gzip(hArchive)
     If lResult <> 0 Then
+        pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "archive_read_support_filter_gzip", "Decompression init failed (" & lResult & ")"
         GoTo QH
     End If
     lResult = archive_read_support_format_raw(hArchive)
     If lResult <> 0 Then
+        pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "archive_read_support_format_raw", "Decompression init failed (" & lResult & ")"
         GoTo QH
     End If
     lReaderPfn = pvAddressOfReaderCallback.ArchiveReaderCallback(0, Nothing, 0)
-    lReaderPfn = InitRedirectReaderThunk(uReaderThunk, ObjPtr(Me), lReaderPfn)
-    lResult = archive_read_open(hArchive, ObjPtr(pInput), 0, lReaderPfn, 0)
+    lThunkPtr = InitRedirectReaderThunk(ObjPtr(Me), lReaderPfn)
+    If lThunkPtr = 0 Then
+        pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME, "Failed to allocate reader thunk"
+        GoTo QH
+    End If
+    lResult = archive_read_open(hArchive, ObjPtr(pInput), 0, lThunkPtr, 0)
     If lResult <> 0 Then
+        pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "archive_read_open", "Decompression error (" & lResult & ")"
         GoTo QH
     End If
     lResult = archive_read_next_header(hArchive, 0)
     If lResult <> 0 Then
+        pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "archive_read_next_header", "Decompression error (" & lResult & ")"
         GoTo QH
     End If
     ReDim baData(0 To BUFF_SIZE - 1) As Byte
     Do
-        lSize = archive_read_data(hArchive, baData(0), UBound(baData) + 1)
+        lSize = archive_read_data(hArchive, baData(0), BUFF_SIZE)
         If lSize < 0 Then
             pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "archive_read_data", "Decompression error (" & lSize & ")"
             GoTo QH
@@ -1977,11 +2396,13 @@ Private Function pvUngzipStream(pInput As IUnknown, pOutput As IUnknown) As Bool
         If lSize = 0 Then
             Exit Do
         End If
-        If UBound(baData) + 1 <> lSize Then
-            ReDim Preserve baData(0 To lSize - 1) As Byte
+        If lTotalSize > MAX_DECOMPRESS_SIZE - lSize Then
+            pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME, "Decompressed response exceeds maximum size"
+            GoTo QH
         End If
+        lTotalSize = lTotalSize + lSize
         If pOutput Is Nothing Then
-            Set pOutput = SHCreateMemStream(baData(0), UBound(baData) + 1)
+            Set pOutput = SHCreateMemStream(baData(0), lSize)
             If pOutput Is Nothing Then
                 pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "SHCreateMemStream", "Out of memory"
                 GoTo QH
@@ -1992,23 +2413,30 @@ Private Function pvUngzipStream(pInput As IUnknown, pOutput As IUnknown) As Bool
                 GoTo QH
             End If
         Else
-            hResult = IStream_Write(pOutput, baData)
+            hResult = IStream_Write(pOutput, baData, Length:=lSize)
             If hResult < 0 Then
                 pvSetError hResult, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "IStream_Write"
                 GoTo QH
             End If
         End If
     Loop
+    If pOutput Is Nothing Then
+        Set pOutput = SHCreateMemStream(ByVal 0, 0)
+    End If
     '--- success
     pvUngzipStream = True
 QH:
     If hArchive <> 0 Then
         Call archive_read_free(hArchive)
     End If
+    If lThunkPtr <> 0 Then
+        Call VirtualFree(lThunkPtr, 0, MEM_RELEASE)
+    End If
     Erase m_uResponse.ContentData
     Exit Function
 EH:
-    PrintError FUNC_NAME
+    pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME, Err.Description
+    Resume QH
 End Function
 
 Public Function ArchiveReaderCallback(ByVal hArchive As Long, ByVal pInput As IUnknown, lBufferPtr As Long) As Long
@@ -2035,7 +2463,7 @@ EH:
     PrintError FUNC_NAME
 End Function
 
-Private Function InitRedirectReaderThunk(uThunk As UcsRedirectReaderThunk, ByVal ParamValue As Long, ByVal pfnDest As Long) As Long
+Private Function InitRedirectReaderThunk(ByVal ParamValue As Long, ByVal pfnDest As Long) As Long
     ' 54                   push        esp
     ' 54                   push        esp
     ' 33 C0                xor         eax,eax
@@ -2053,6 +2481,9 @@ Private Function InitRedirectReaderThunk(uThunk As UcsRedirectReaderThunk, ByVal
     ' C2 0C 00             ret         0Ch
     ' 90                   nop
     ' 90                   nop
+    Dim uThunk          As UcsRedirectReaderThunk
+    Dim lPtr            As Long
+    
     With uThunk
         .Code(0) = &HC0335454
         .Code(1) = &H34FF14B0
@@ -2063,9 +2494,12 @@ Private Function InitRedirectReaderThunk(uThunk As UcsRedirectReaderThunk, ByVal
         .Code(6) = pfnDest
         .Code(7) = &HC258D0FF
         .Code(8) = &H9090000C
-        Call VirtualProtect(.Code(0), Len(uThunk), PAGE_EXECUTE_READWRITE, 0)
     End With
-    InitRedirectReaderThunk = VarPtr(uThunk.Code(0))
+    lPtr = VirtualAlloc(0, LenB(uThunk), MEM_COMMIT, PAGE_EXECUTE_READWRITE)
+    If lPtr <> 0 Then
+        Call CopyMemory(ByVal lPtr, uThunk.Code(0), LenB(uThunk))
+        InitRedirectReaderThunk = lPtr
+    End If
 End Function
 
 Private Function pvToTextArray(sText As String, Optional ByVal CodePage As UcsAsyncSocketCodePageEnum = ucsScpUtf8) As Byte()
@@ -2085,8 +2519,47 @@ Private Function pvToStringAndFree(ByVal lPtr As Long) As Variant
 End Function
 
 Public Sub SetCookie(ByVal sDomain As String, ByVal sPath As String, ByVal sValue As String)
-    Dim oCol            As Collection
+    Dim bHostOnly       As Boolean
     
+    bHostOnly = (LenB(Trim$(sDomain)) = 0)
+    pvStoreCookie sDomain, sPath, sValue, False, bHostOnly, False
+End Sub
+
+Private Sub pvSetResponseCookie(sHost As String, ByVal sDomain As String, ByVal sPath As String, ByVal sValue As String, ByVal IsSecure As Boolean, sMaxAge As String)
+    Dim bHostOnly       As Boolean
+    Dim bDelete         As Boolean
+    
+    sDomain = Trim$(sDomain)
+    If LenB(sDomain) <> 0 Then
+        If Not pvIsValidCookieDomain(sHost, sDomain) Then
+            Exit Sub
+        End If
+    Else
+        sDomain = sHost
+        bHostOnly = True
+    End If
+    If LenB(sMaxAge) <> 0 And IsNumeric(sMaxAge) Then
+        If Val(sMaxAge) <= 0 Then
+            bDelete = True
+        End If
+    End If
+    pvStoreCookie sDomain, sPath, sValue, IsSecure, bHostOnly, bDelete
+End Sub
+
+Private Sub pvStoreCookie(ByVal sDomain As String, ByVal sPath As String, ByVal sValue As String, ByVal IsSecure As Boolean, ByVal IsHostOnly As Boolean, ByVal IsDelete As Boolean)
+    Dim oCol            As Collection
+    Dim lEqPos          As Long
+    Dim sName           As String
+    Dim lIdx            As Long
+    Dim vParts          As Variant
+    Dim sExistingName   As String
+    Dim sFlags          As String
+    
+    sValue = Trim$(sValue)
+    If LenB(sValue) = 0 Or pvContainsCrLf(sValue) Or pvContainsCrLf(sDomain) Or pvContainsCrLf(sPath) Then
+        Exit Sub
+    End If
+    sDomain = LCase$(Trim$(sDomain))
     If Left$(sDomain, 1) = "." Then
         sDomain = Mid$(sDomain, 2)
     End If
@@ -2094,47 +2567,172 @@ Public Sub SetCookie(ByVal sDomain As String, ByVal sPath As String, ByVal sValu
         sDomain = Left$(sDomain, Len(sDomain) - 1)
     End If
     If LenB(sDomain) = 0 Then
-        sDomain = m_uRequest.Remote.Host
+        sDomain = LCase$(m_uRequest.Remote.Host)
+        If Right$(sDomain, 1) = "." Then
+            sDomain = Left$(sDomain, Len(sDomain) - 1)
+        End If
+    End If
+    If LenB(sDomain) = 0 Then
+        Exit Sub
     End If
     If Left$(sPath, 1) <> "/" Then
-        sPath = m_uRequest.Remote.Path
-    End If
-    If Right$(sPath, 1) <> "/" Then
-        sPath = sPath & "/"
+        sPath = pvDefaultCookiePath(m_uRequest.Remote.Path)
     End If
     If m_oCookies.Exists(sDomain) Then
         Set oCol = m_oCookies.Item(sDomain)
+    ElseIf IsDelete Then
+        Exit Sub
     Else
         Set oCol = New Collection
         Set m_oCookies.Item(sDomain) = oCol
     End If
-    oCol.Add sPath & Chr$(1) & sValue
+    lEqPos = InStr(sValue, "=")
+    If lEqPos > 0 Then
+        sName = Trim$(Left$(sValue, lEqPos - 1))
+    Else
+        sName = sValue
+    End If
+    For lIdx = oCol.Count To 1 Step -1
+        vParts = Split(oCol.Item(lIdx), Chr$(1), Limit:=3)
+        If UBound(vParts) >= 2 Then
+            If CStr(vParts(0)) = sPath And ((InStr(CStr(vParts(1)), "H") > 0) = IsHostOnly) Then
+                lEqPos = InStr(CStr(vParts(2)), "=")
+                If lEqPos > 0 Then
+                    sExistingName = Trim$(Left$(CStr(vParts(2)), lEqPos - 1))
+                Else
+                    sExistingName = CStr(vParts(2))
+                End If
+                If sExistingName = sName Then
+                    oCol.Remove lIdx
+                End If
+            End If
+        End If
+    Next
+    If Not IsDelete Then
+        sFlags = IIf(IsSecure, "S", vbNullString) & IIf(IsHostOnly, "H", vbNullString)
+        oCol.Add sPath & Chr$(1) & sFlags & Chr$(1) & sValue
+    End If
 End Sub
 
-Private Function pvGetAllCookies(ByVal sDomain As String, ByVal sPath As String) As String
+Private Function pvDefaultCookiePath(sReqPath As String) As String
+    Dim lSlash          As Long
+    
+    If LenB(sReqPath) = 0 Or Left$(sReqPath, 1) <> "/" Then
+        pvDefaultCookiePath = "/"
+    Else
+        lSlash = InStrRev(sReqPath, "/")
+        If lSlash <= 1 Then
+            pvDefaultCookiePath = "/"
+        Else
+            pvDefaultCookiePath = Left$(sReqPath, lSlash - 1)
+        End If
+    End If
+End Function
+
+Private Function pvMatchCookiePath(sReqPath As String, sCookiePath As String) As Boolean
+    If sReqPath = sCookiePath Then
+        pvMatchCookiePath = True
+    ElseIf Left$(sReqPath, Len(sCookiePath)) = sCookiePath Then
+        If Right$(sCookiePath, 1) = "/" Then
+            pvMatchCookiePath = True
+        ElseIf Mid$(sReqPath, Len(sCookiePath) + 1, 1) = "/" Then
+            pvMatchCookiePath = True
+        End If
+    End If
+End Function
+
+Private Function pvIsIpHost(sHost As String) As Boolean
+    Dim lIdx            As Long
+    Dim lChar           As Long
+    
+    If LenB(sHost) = 0 Then
+        Exit Function
+    End If
+    If Left$(sHost, 1) = "[" Then
+        pvIsIpHost = True
+        Exit Function
+    End If
+    For lIdx = 1 To Len(sHost)
+        lChar = Asc(Mid$(sHost, lIdx, 1))
+        If Not ((lChar >= 48 And lChar <= 57) Or lChar = 46) Then
+            Exit Function
+        End If
+    Next
+    pvIsIpHost = True
+End Function
+
+Private Function pvIsValidCookieDomain(ByVal sHost As String, ByVal sDomain As String) As Boolean
+    sHost = LCase$(Trim$(sHost))
+    If Right$(sHost, 1) = "." Then
+        sHost = Left$(sHost, Len(sHost) - 1)
+    End If
+    sDomain = LCase$(Trim$(sDomain))
+    If Left$(sDomain, 1) = "." Then
+        sDomain = Mid$(sDomain, 2)
+    End If
+    If Right$(sDomain, 1) = "." Then
+        sDomain = Left$(sDomain, Len(sDomain) - 1)
+    End If
+    If LenB(sHost) = 0 Or LenB(sDomain) = 0 Or pvContainsCrLf(sDomain) Then
+        Exit Function
+    End If
+    If sHost = sDomain Then
+        pvIsValidCookieDomain = True
+    ElseIf pvIsIpHost(sHost) Then
+        pvIsValidCookieDomain = False
+    ElseIf InStr(sDomain, ".") = 0 Then
+        '--- reject bare TLD / single-label domain attributes
+        pvIsValidCookieDomain = False
+    ElseIf Len(sHost) > Len(sDomain) + 1 Then
+        pvIsValidCookieDomain = (Right$(sHost, Len(sDomain) + 1) = "." & sDomain)
+    End If
+End Function
+
+Private Function pvGetAllCookies(ByVal sDomain As String, ByVal sPath As String, Optional ByVal IsSecure As Boolean) As String
     Dim vRetVal         As Variant
     Dim oCol            As Collection
     Dim vKey            As Variant
+    Dim bExactHost      As Boolean
+    Dim bIsIp           As Boolean
+    Dim lDot            As Long
     
     vRetVal = Array()
+    sDomain = LCase$(Trim$(sDomain))
     If Right$(sDomain, 1) = "." Then
         sDomain = Left$(sDomain, Len(sDomain) - 1)
     End If
     If Left$(sPath, 1) <> "/" Then
         sPath = "/"
     End If
-    Do While InStr(sDomain, ".") <> 0
+    bExactHost = True
+    bIsIp = pvIsIpHost(sDomain)
+    Do While LenB(sDomain) <> 0
         If m_oCookies.Exists(sDomain) Then
             Set oCol = m_oCookies.Item(sDomain)
             For Each vKey In oCol
-                vKey = Split(vKey, Chr$(1), Limit:=2)
-                If Left$(sPath, Len(vKey(0))) = vKey(0) Then
-                    ReDim Preserve vRetVal(0 To UBound(vRetVal) + 1) As Variant
-                    vRetVal(UBound(vRetVal)) = vKey(1)
+                vKey = Split(vKey, Chr$(1), Limit:=3)
+                If UBound(vKey) >= 2 Then
+                    If (InStr(CStr(vKey(1)), "S") = 0 Or IsSecure) And (InStr(CStr(vKey(1)), "H") = 0 Or bExactHost) Then
+                        If pvMatchCookiePath(sPath, CStr(vKey(0))) Then
+                            ReDim Preserve vRetVal(0 To UBound(vRetVal) + 1) As Variant
+                            vRetVal(UBound(vRetVal)) = vKey(2)
+                        End If
+                    End If
                 End If
             Next
         End If
-        sDomain = Mid$(sDomain, InStr(sDomain, ".") + 1)
+        If bIsIp Then
+            Exit Do
+        End If
+        lDot = InStr(sDomain, ".")
+        If lDot = 0 Then
+            Exit Do
+        End If
+        sDomain = Mid$(sDomain, lDot + 1)
+        If InStr(sDomain, ".") = 0 Then
+            Exit Do
+        End If
+        bExactHost = False
     Loop
     pvGetAllCookies = Join(vRetVal, "; ")
 End Function
@@ -2177,9 +2775,14 @@ Private Function IStream_Read(pStm As IUnknown, baData() As Byte, Optional Bytes
     End If
 End Function
 
-Private Function IStream_Write(pStm As IUnknown, baData() As Byte, Optional BytesWritten As Long) As Long
+Private Function IStream_Write(pStm As IUnknown, baData() As Byte, Optional BytesWritten As Long, Optional ByVal Length As Long = -1) As Long
     If Not pStm Is Nothing And UBound(baData) >= 0 Then
-        IStream_Write = DispCallByVtbl(pStm, 4, VarPtr(baData(0)), UBound(baData) + 1, VarPtr(BytesWritten))
+        If Length < 0 Then
+            Length = UBound(baData) + 1
+        End If
+        If Length > 0 Then
+            IStream_Write = DispCallByVtbl(pStm, 4, VarPtr(baData(0)), Length, VarPtr(BytesWritten))
+        End If
     End If
 End Function
 
@@ -2408,18 +3011,46 @@ Private Sub m_oSocket_OnClose()
     Const FUNC_NAME     As String = "m_oSocket_OnClose"
     Dim baData()        As Byte
     Dim dblBytes        As Double
+    Dim lPrevSize       As Long
+    Dim ePrevState      As UcsStateEnum
     
     On Error GoTo EH
+    Do While m_eState = ucsWaitRecvHeaders Or m_eState = ucsWaitRecvProxy
+        lPrevSize = m_uResponse.RecvBuffer.Size
+        ePrevState = m_eState
+        m_oSocket_OnReceive
+        If m_uResponse.RecvBuffer.Size <= lPrevSize And m_eState = ePrevState Then
+            Exit Do
+        End If
+    Loop
     If m_eState = ucsWaitRecvBody Then
         Do
             dblBytes = m_uResponse.BytesProgress
             m_oSocket_OnReceive
+            If m_eState <> ucsWaitRecvBody Then
+                Exit Do
+            End If
         Loop While m_uResponse.BytesProgress > dblBytes
-        baData = vbNullString
-        pvRecvBody baData, m_uResponse, Flush:=True
+        If m_eState = ucsWaitRecvBody Then
+            If pvIsEqual(m_uResponse.TransferEncoding, "chunked") And Not m_uResponse.ChunkedDone Then
+                pvSetError ERROR_WINHTTP_INVALID_SERVER_RESPONSE, MODULE_NAME & "." & FUNC_NAME, "Connection closed before final chunk"
+                GoTo QH
+            ElseIf m_uResponse.ContentLength >= 0 And m_uResponse.BytesProgress < m_uResponse.ContentLength Then
+                pvSetError ERROR_WINHTTP_INVALID_SERVER_RESPONSE, MODULE_NAME & "." & FUNC_NAME, "Connection closed prematurely"
+                GoTo QH
+            Else
+                baData = vbNullString
+                pvSetState ucsIdle
+                pvRecvBody baData, m_uResponse, Flush:=True
+            End If
+        End If
+    ElseIf m_eState <> ucsIdle Then
+        pvSetError ERROR_WINHTTP_INVALID_SERVER_RESPONSE, MODULE_NAME & "." & FUNC_NAME, "Connection closed unexpectedly"
+        GoTo QH
     End If
     pvSetState ucsIdle
     m_oSocket.Close_
+QH:
     Exit Sub
 EH:
     pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME, Err.Description
