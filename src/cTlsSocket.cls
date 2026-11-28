@@ -1570,6 +1570,9 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
                 Exit Do
             End If
         Loop
+        If Not TlsIsReady(m_uCtx) Then
+            Exit Do
+        End If
         bResult = TlsReceive(m_uCtx, baRecv, -1, m_baRecvBuffer, m_lRecvPos, m_baSendBuffer, m_lSendPos)
         Call pvHandleSend
         If Not bResult Then
