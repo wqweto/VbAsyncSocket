@@ -1897,7 +1897,7 @@ Unencrypted:
                 If uInput.Data(uInput.Pos) <> 1 Then
                     GoTo UnexpectedRecordType
                 End If
-                If .State = ucsTlsStatePostHandshake Then
+                If .State = ucsTlsStatePostHandshake Or .MessBuffer.Size > 0 Then
                     GoTo UnexpectedRecordType
                 End If
                 If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 Then
@@ -2077,6 +2077,9 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                     pvTlsBuildClientHello uCtx, .SendBuffer
                 End If
                 If .State = ucsTlsStateExpectEncryptedExtensions And .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
+                    If uInput.Pos <> lInputEnd Then
+                        GoTo UnexpectedMessageType
+                    End If
                     pvTlsDeriveHandshakeSecrets uCtx
                 End If
             Case ucsTlsStateExpectEncryptedExtensions
@@ -2324,6 +2327,9 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                     pvTlsBuildClientLegacyKeyExchange uCtx, .SendBuffer
                 End If
                 If .State = ucsTlsStatePostHandshake And .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
+                    If uInput.Pos <> lInputEnd Then
+                        GoTo UnexpectedMessageType
+                    End If
                     pvTlsGetHandshakeHash uCtx, baHandshakeHash
                     pvTlsBuildClientHandshakeFinished uCtx, .SendBuffer
                     pvTlsDeriveApplicationSecrets uCtx, baHandshakeHash
@@ -2439,6 +2445,9 @@ RenegotiateClientHello:
                 End If
                 pvTlsBuildServerHello uCtx, .SendBuffer
                 If .State = ucsTlsStateExpectClientFinished Then
+                    If uInput.Pos <> lInputEnd Then
+                        GoTo UnexpectedMessageType
+                    End If
                     pvTlsDeriveHandshakeSecrets uCtx
                     pvTlsBuildServerHandshakeFinished uCtx, .SendBuffer
                 End If
@@ -2516,6 +2525,9 @@ RenegotiateClientHello:
                 '--- post-process ucsTlsStateExpectClientFinished
                 If .State = ucsTlsStatePostHandshake Then
                     If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
+                        If uInput.Pos <> lInputEnd Then
+                            GoTo UnexpectedMessageType
+                        End If
                         pvTlsGetHandshakeHash uCtx, baHandshakeHash
                         pvTlsDeriveApplicationSecrets uCtx, baHandshakeHash
                         pvTlsResetHandshakeHash uCtx
@@ -2585,6 +2597,9 @@ RenegotiateClientHello:
                         '--- ack by TLS_HANDSHAKE_KEY_UPDATE w/ update_not_requested(0)
                         pvArrayByte baTemp, TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0
                         pvTlsBuildApplicationData uCtx, .SendBuffer, baTemp, 0, UBound(baTemp) + 1, TLS_CONTENT_TYPE_HANDSHAKE
+                    End If
+                    If uInput.Pos <> lInputEnd Then
+                        GoTo UnexpectedMessageType
                     End If
                     pvTlsDeriveKeyUpdate uCtx, lRequestUpdate <> 0
                 Case TLS_HANDSHAKE_CERTIFICATE_REQUEST
