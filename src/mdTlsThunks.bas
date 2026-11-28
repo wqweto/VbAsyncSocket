@@ -2316,11 +2316,16 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                     End If
                     '--- secure renegotiation check
                     If pvArraySize(.LocalLegacyVerifyData) > 0 Then
-                        If pvArraySize(.RemoteLegacyRenegInfo) <> 2 * TLS_VERIFY_DATA_SIZE Or pvArraySize(.RemoteLegacyVerifyData) <> TLS_VERIFY_DATA_SIZE Then
+                        If Not SearchCollection(.RemoteExtensions, "#" & TLS_EXTENSION_RENEGOTIATION_INFO) _
+                                Or pvArraySize(.LocalLegacyVerifyData) <> TLS_VERIFY_DATA_SIZE _
+                                Or pvArraySize(.RemoteLegacyVerifyData) <> TLS_VERIFY_DATA_SIZE Then
                             GoTo SecureRenegotiationFailed
-                        ElseIf InStrB(.RemoteLegacyRenegInfo, .LocalLegacyVerifyData) <> 1 Then
-                            GoTo SecureRenegotiationFailed
-                        ElseIf InStrB(TLS_VERIFY_DATA_SIZE + 1, .RemoteLegacyRenegInfo, .RemoteLegacyVerifyData) <> TLS_VERIFY_DATA_SIZE + 1 Then
+                        End If
+                        uVerify.Size = 0
+                        pvBufferWriteArray uVerify, .LocalLegacyVerifyData
+                        pvBufferWriteArray uVerify, .RemoteLegacyVerifyData
+                        pvBufferWriteEOF uVerify
+                        If Not pvArrayEqual(.RemoteLegacyRenegInfo, uVerify.Data) Then
                             GoTo SecureRenegotiationFailed
                         End If
                     End If
@@ -2548,6 +2553,9 @@ RenegotiateClientHello:
                     If lMessageSize <> 0 Then
                         GoTo InvalidSize
                     End If
+                    If pvArraySize(.LocalLegacyVerifyData) = 0 Or pvArraySize(.RemoteLegacyVerifyData) = 0 Then
+                        GoTo SecureRenegotiationFailed
+                    End If
                     .State = ucsTlsStateExpectServerHello
                     .AlpnNegotiated = vbNullString
                     .SniRequested = vbNullString
@@ -2556,6 +2564,7 @@ RenegotiateClientHello:
                     .CipherSuite = 0
                     .SignatureScheme = 0
                     .PrevRecordType = 0
+                    Erase .RemoteLegacyRenegInfo
                     pvTlsBuildClientHello uCtx, .SendBuffer
 #If ImplTlsServer Then
                 Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 And .IsServer, TLS_HANDSHAKE_CLIENT_HELLO, -1)
@@ -2689,6 +2698,7 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
     Dim lNameSize       As Long
     Dim lCookieSize     As Long
     Dim baSentinel()    As Byte
+    Dim baExpected()    As Byte
     Dim lIdx            As Long
 
     On Error GoTo EH
@@ -2726,6 +2736,7 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
         pvBufferReadLong uInput, lLegacyCompress
         Debug.Assert lLegacyCompress = 0
         Set .RemoteExtensions = New Collection
+        Erase .RemoteLegacyRenegInfo
         If uInput.Pos < lInputEnd Then
             pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lBlockSize
                 lBlockEnd = uInput.Pos + lBlockSize
@@ -2814,6 +2825,9 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
                                 End If
                                 pvBufferReadArray uInput, .RemoteLegacyRenegInfo, lNameSize
                             pvBufferReadBlockEnd uInput
+                            If pvArraySize(.LocalLegacyVerifyData) = 0 And lNameSize <> 0 Then
+                                GoTo SecureRenegotiationFailed
+                            End If
                         Case Else
                             uInput.Pos = uInput.Pos + lExtSize
                         End Select
@@ -2840,6 +2854,20 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
                 End If
             End If
         End If
+        '--- RFC 5746 section 3.5: verify renegotiation_info during renegotiation
+        If pvArraySize(.LocalLegacyVerifyData) > 0 Then
+            If Not SearchCollection(.RemoteExtensions, "#" & TLS_EXTENSION_RENEGOTIATION_INFO) _
+                    Or pvArraySize(.LocalLegacyVerifyData) <> TLS_VERIFY_DATA_SIZE _
+                    Or pvArraySize(.RemoteLegacyVerifyData) <> TLS_VERIFY_DATA_SIZE Then
+                GoTo SecureRenegotiationFailed
+            End If
+            pvArrayAllocate baExpected, 2 * TLS_VERIFY_DATA_SIZE, FUNC_NAME & ".baExpected"
+            Call CopyMemory(baExpected(0), .LocalLegacyVerifyData(0), TLS_VERIFY_DATA_SIZE)
+            Call CopyMemory(baExpected(TLS_VERIFY_DATA_SIZE), .RemoteLegacyVerifyData(0), TLS_VERIFY_DATA_SIZE)
+            If Not pvArrayEqual(.RemoteLegacyRenegInfo, baExpected) Then
+                GoTo SecureRenegotiationFailed
+            End If
+        End If
     End With
     '--- success
     pvTlsParseHandshakeServerHello = True
@@ -2848,6 +2876,10 @@ QH:
 IllegalDowngrade:
     sError = ERR_ILLEGAL_DOWNGRADE
     eAlertCode = uscTlsAlertIllegalParameter
+    GoTo QH
+SecureRenegotiationFailed:
+    sError = ERR_SECURE_RENEGOTIATION_FAILED
+    eAlertCode = uscTlsAlertHandshakeFailure
     GoTo QH
 InvalidSize:
     sError = IIf(lExtType < 0, ERR_INVALID_SIZE, Replace(ERR_INVALID_SIZE_EXTENSION, "%1", pvTlsGetExtensionName(lExtType)))
@@ -2902,6 +2934,7 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
     With uCtx
         Set cPrevRemoteExt = .RemoteExtensions
         Set .RemoteExtensions = New Collection
+        Erase .RemoteLegacyRenegInfo
         .ProtocolVersion = IIf((.LocalFeatures And ucsTlsSupportTls12) <> 0 And Not .HelloRetryRequest, TLS_PROTOCOL_VERSION_TLS12, TLS_PROTOCOL_VERSION_TLS13)
         pvBufferReadLong uInput, .RemoteProtocolVersion, Size:=2
         If .RemoteProtocolVersion < TLS_PROTOCOL_VERSION_TLS12 Then
@@ -3218,10 +3251,8 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
                                 End If
                                 pvBufferReadArray uInput, .RemoteLegacyRenegInfo, lBlockSize
                             pvBufferReadBlockEnd uInput
-                            If lBlockSize > 0 Then
-                                If Not pvArrayFastEqual(.RemoteLegacyRenegInfo, .RemoteLegacyVerifyData) Then
-                                    GoTo SecureRenegotiationFailed
-                                End If
+                            If Not pvArrayEqual(.RemoteLegacyRenegInfo, .RemoteLegacyVerifyData) Then
+                                GoTo SecureRenegotiationFailed
                             End If
                         Case IIf((.LocalFeatures And ucsTlsSupportTls12) <> 0, TLS_EXTENSION_EXTENDED_MASTER_SECRET, -1)
                             If lExtSize <> 0 Then
@@ -3282,9 +3313,15 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
                 GoTo NoExtension
             End If
         Else
+            If pvArraySize(.RemoteLegacyVerifyData) > 0 Then
+                If Not SearchCollection(.RemoteExtensions, "#" & TLS_EXTENSION_RENEGOTIATION_INFO) Then
+                    GoTo SecureRenegotiationFailed
+                End If
+            End If
             For Each vElem In Array(TLS_EXTENSION_EXTENDED_MASTER_SECRET, TLS_EXTENSION_ENCRYPT_THEN_MAC, TLS_EXTENSION_RENEGOTIATION_INFO)
                 If SearchCollection(cPrevRemoteExt, "#" & vElem) Then
                     If Not SearchCollection(.RemoteExtensions, "#" & vElem) Then
+                        lExtType = vElem
                         GoTo NoExtension
                     End If
                 End If
