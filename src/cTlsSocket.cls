@@ -13,7 +13,7 @@ Attribute VB_PredeclaredId = False
 Attribute VB_Exposed = False
 '=========================================================================
 '
-' VbAsyncSocket Project (c) 2018-2023 by wqweto@gmail.com
+' VbAsyncSocket Project (c) 2018-2026 by wqweto@gmail.com
 '
 ' Simple and thin WinSock API wrappers for VB6
 '
@@ -62,6 +62,8 @@ End Enum
 ' API
 '=========================================================================
 
+'--- for recv
+Private Const MSG_PEEK                                  As Long = 2
 '--- for CryptAcquireContext
 Private Const PROV_RSA_FULL                             As Long = 1
 Private Const CRYPT_DELETEKEYSET                        As Long = &H10
@@ -1090,7 +1092,7 @@ Public Sub PostEvent(ByVal EventMask As UcsAsyncSocketEventMaskEnum, Optional By
                 pvFireOnReceive
                 pvFireAfterNotify EventMask
             End If
-            m_oSocket.Receive 0, 0 '--- enable FD_READ notification
+            m_oSocket.Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
         End If
     Else
         m_oSocket.PostEvent EventMask, Immediate
@@ -2005,7 +2007,7 @@ Private Sub m_oAsyncSocket_AfterNotify(ByVal EventMask As UcsAsyncSocketEventMas
     On Error GoTo EH
     If m_bUseTls Then
         If EventMask = ucsSfdRead And AvailableBytes = 0 Then
-            m_oSocket.Receive 0, 0 '--- enable FD_READ notification
+            m_oSocket.Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
         End If
     Else
         pvFireAfterNotify EventMask
@@ -2566,11 +2568,13 @@ Private Function pvPkiSystemStoreImportCertificate(ByVal SubjectOrIssuers As Var
         End If
         Do While pCertContext <> 0
             '--- check if (persistent) private key is availabe for the certificate
-            If CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, ByVal 0, lSize) <> 0 And lSize <> 0 Then
-                If hMemStore = 0 Then
-                    Exit Do
+            If CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, ByVal 0, lSize) <> 0 Then
+                If lSize <> 0 Then
+                    If hMemStore = 0 Then
+                        Exit Do
+                    End If
+                    Call CertAddCertificateContextToStore(hMemStore, pCertContext, CERT_STORE_ADD_USE_EXISTING, ByVal 0)
                 End If
-                Call CertAddCertificateContextToStore(hMemStore, pCertContext, CERT_STORE_ADD_USE_EXISTING, ByVal 0)
             End If
             pCertContext = CertFindCertificateInStore(hCertStore, X509_ASN_ENCODING, 0, dwFindType, ByVal pvFindPara, pCertContext)
         Loop

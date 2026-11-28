@@ -1,7 +1,7 @@
 Attribute VB_Name = "mdTlsNative"
 '=========================================================================
 '
-' VbAsyncSocket Project (c) 2018-2022 by wqweto@gmail.com
+' VbAsyncSocket Project (c) 2018-2026 by wqweto@gmail.com
 '
 ' Simple and thin WinSock API wrappers for VB6
 '
@@ -639,11 +639,13 @@ RetryCredentials:
             uCred.dwFlags = uCred.dwFlags Or SCH_CRED_NO_DEFAULT_CREDS          ' Prevent Schannel from attempting to automatically supply a certificate chain for client authentication.
             uCred.dwFlags = uCred.dwFlags Or SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT ' Force TLS certificate status request extension (commonly known as OCSP stapling) to be sent on Vista or later
             If pvCollectionCount(cCerts) > 0 Then
-                If pvTlsImportToCertStore(cCerts, cPrivKey, sKeyName, pCertContext) And pCertContext <> 0 Then
-                    aCred(uCred.cCreds) = pCertContext
-                    uCred.cCreds = uCred.cCreds + 1
-                    uCred.paCred = VarPtr(aCred(0))
-                    .ContextReq = .ContextReq Or ISC_REQ_USE_SUPPLIED_CREDS     ' Schannel must not attempt to supply credentials for the client automatically.
+                If pvTlsImportToCertStore(cCerts, cPrivKey, sKeyName, pCertContext) Then
+                    If pCertContext <> 0 Then
+                        aCred(uCred.cCreds) = pCertContext
+                        uCred.cCreds = uCred.cCreds + 1
+                        uCred.paCred = VarPtr(aCred(0))
+                        .ContextReq = .ContextReq Or ISC_REQ_USE_SUPPLIED_CREDS     ' Schannel must not attempt to supply credentials for the client automatically.
+                    End If
                 End If
             End If
             hResult = -1
@@ -771,13 +773,15 @@ RetryCredentials:
                     End If
                     pvInitSecDesc .InDesc, .TlsSizes.cBuffers, .InBuffers
                     pvInitSecDesc .OutDesc, .TlsSizes.cBuffers, .OutBuffers
-                    If QueryContextAttributes(.hTlsContext, SECPKG_ATTR_REMOTE_CERT_CONTEXT, pCertContext) = 0 And pCertContext <> 0 Then
-                        Call CopyMemory(uCertContext, ByVal pCertContext, Len(uCertContext))
-                        If Not pvTlsExportFromCertStore(pCertContext, uCertContext.hCertStore, .RemoteCertificates, .RemoteCertStatuses) Then
-                            GoTo QH
+                    If QueryContextAttributes(.hTlsContext, SECPKG_ATTR_REMOTE_CERT_CONTEXT, pCertContext) = 0 Then
+                        If pCertContext <> 0 Then
+                            Call CopyMemory(uCertContext, ByVal pCertContext, Len(uCertContext))
+                            If Not pvTlsExportFromCertStore(pCertContext, uCertContext.hCertStore, .RemoteCertificates, .RemoteCertStatuses) Then
+                                GoTo QH
+                            End If
+                            Call CertFreeCertificateContext(pCertContext)
+                            pCertContext = 0
                         End If
-                        Call CertFreeCertificateContext(pCertContext)
-                        pCertContext = 0
                     End If
                     If LenB(.AlpnProtocols) <> 0 Then
                         .AlpnNegotiated = vbNullString
@@ -1549,11 +1553,13 @@ Private Function pvTlsExportCertContext(ByVal pCertContext As Long, cCerts As Co
     cCerts.Add baCert
     '--- collect OCSP response (empty if none so that statuses stay in sync with certificates)
     baCert = vbNullString
-    If CertGetCertificateContextProperty(pCertContext, CERT_OCSP_RESPONSE_PROP_ID, ByVal 0, lSize) <> 0 And lSize > 0 Then
-        pvArrayReallocate baCert, lSize, FUNC_NAME & ".baCert"
-        If CertGetCertificateContextProperty(pCertContext, CERT_OCSP_RESPONSE_PROP_ID, baCert(0), lSize) = 0 Then
-            hResult = Err.LastDllError
-            Exit Function
+    If CertGetCertificateContextProperty(pCertContext, CERT_OCSP_RESPONSE_PROP_ID, ByVal 0, lSize) <> 0 Then
+        If lSize <> 0 Then
+            pvArrayReallocate baCert, lSize, FUNC_NAME & ".baCert"
+            If CertGetCertificateContextProperty(pCertContext, CERT_OCSP_RESPONSE_PROP_ID, baCert(0), lSize) = 0 Then
+                hResult = Err.LastDllError
+                Exit Function
+            End If
         End If
     End If
     cStatuses.Add baCert

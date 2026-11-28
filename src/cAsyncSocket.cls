@@ -13,7 +13,7 @@ Attribute VB_PredeclaredId = False
 Attribute VB_Exposed = False
 '=========================================================================
 '
-' VbAsyncSocket Project (c) 2018-2023 by wqweto@gmail.com
+' VbAsyncSocket Project (c) 2018-2026 by wqweto@gmail.com
 '
 ' Simple and thin WinSock API wrappers for VB6
 '
@@ -155,6 +155,8 @@ Private Const ERR_TIMEOUT                   As Long = &H800705B4
 '--- for ioctlsocket
 Private Const FIONREAD                      As Long = &H4004667F
 Private Const FIONBIO                       As Long = &H8004667E
+'--- for recv
+Private Const MSG_PEEK                      As Long = 2
 '--- for shutdown
 Private Const SD_SEND                       As Long = 1
 '--- for WSAGetLastError
@@ -1156,6 +1158,8 @@ Private Sub pvDoNotify(ByVal wParam As Long, ByVal lParam As Long)
         End If
         If lBytes <> 0 Then
             RaiseEvent OnReceive
+        Else
+            Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
         End If
     Case [_ucsSfdForceRead]
         RaiseEvent OnReceive
