@@ -80,6 +80,7 @@ Private Const X509_ASN_ENCODING                         As Long = 1
 Private Const PKCS_7_ASN_ENCODING                       As Long = &H10000
 Private Const PKCS_RSA_PRIVATE_KEY                      As Long = 43
 Private Const PKCS_PRIVATE_KEY_INFO                     As Long = 44
+Private Const X509_OBJECT_IDENTIFIER                    As Long = 73
 Private Const X509_ECC_PRIVATE_KEY                      As Long = 82
 Private Const CRYPT_DECODE_NOCOPY_FLAG                  As Long = &H1
 Private Const CRYPT_DECODE_ALLOC_FLAG                   As Long = &H8000
@@ -263,7 +264,7 @@ Private Type CRYPT_ECC_PRIVATE_KEY_INFO
     dwVersion           As Long
     PrivateKey          As CRYPT_DATA_BLOB
     szCurveOid          As Long
-    PublicKey           As CRYPT_DATA_BLOB
+    PublicKey           As CRYPT_BIT_BLOB
 End Type
 
 Private Type CRYPT_PRIVATE_KEY_INFO
@@ -617,8 +618,8 @@ Public Function TlsHandshake(uCtx As UcsTlsContext, baInput() As Byte, ByVal lSi
             pvInitSecDesc .InDesc, 3, .InBuffers
             pvInitSecDesc .OutDesc, 3, .OutBuffers
             #If ImplTlsServer Then
-                If .IsServer Then
-                    pvTlsParseHandshakeClientHello uCtx, baInput, 0
+                If .IsServer And LenB(.SniRequested) = 0 And .RecvPos > 0 Then
+                    pvTlsParseHandshakeClientHello uCtx, .RecvBuffer, 0, .RecvPos
                 End If
             #End If
             If LenB(.AlpnProtocols) <> 0 Then
@@ -731,6 +732,17 @@ RetryCredentials:
                 pvInitSecBuffer .InBuffers(1), SECBUFFER_EMPTY
                 Exit Do
             ElseIf hResult < 0 Then
+                For lIdx = 0 To UBound(.OutBuffers)
+                    With .OutBuffers(lIdx)
+                        If .cbBuffer > 0 And .BufferType = SECBUFFER_TOKEN Then
+                            lOutputPos = pvWriteBuffer(baOutput, lOutputPos, .pvBuffer, .cbBuffer)
+                        End If
+                        If .pvBuffer <> 0 Then
+                            Call FreeContextBuffer(.pvBuffer)
+                        End If
+                    End With
+                    pvInitSecBuffer .OutBuffers(lIdx), SECBUFFER_EMPTY
+                Next
                 pvTlsSetLastError uCtx, hResult, MODULE_NAME & "." & FUNC_NAME & vbCrLf & sApiSource, AlertCode:=.LastAlertCode
                 '--- treat as warnings TLS1_ALERT_BAD_CERTIFICATE, TLS1_ALERT_UNSUPPORTED_CERT and TLS1_ALERT_CERTIFICATE_UNKNOWN
                 If hResult = SEC_E_CERT_UNKNOWN Then
@@ -848,6 +860,10 @@ RetryCredentials:
                                 cIssuers.Add baCaDn
                             Next
                         End If
+                        If uIssuerInfo.aIssuers <> 0 Then
+                            Call FreeContextBuffer(uIssuerInfo.aIssuers)
+                            uIssuerInfo.aIssuers = 0
+                        End If
                         Set oCallback = Nothing
                         Call vbaObjSetAddref(oCallback, .CertCallback)
                         If oCallback.FireOnCertificate(cIssuers) Then
@@ -876,6 +892,9 @@ RetryCredentials:
     '--- success
     TlsHandshake = True
 QH:
+    If uIssuerInfo.aIssuers <> 0 Then
+        Call FreeContextBuffer(uIssuerInfo.aIssuers)
+    End If
     If pCertContext <> 0 Then
         Call CertFreeCertificateContext(pCertContext)
     End If
@@ -968,6 +987,9 @@ Public Function TlsReceive(uCtx As UcsTlsContext, baInput() As Byte, ByVal lSize
                 If Not TlsHandshake(uCtx, baEmpty, 0, baOutput, lOutputPos) Then
                     GoTo QH
                 End If
+                If .State < ucsTlsStatePostHandshake Then
+                    Exit Do
+                End If
             Case SEC_I_CONTEXT_EXPIRED
                 .State = ucsTlsStateShutdown
                 Exit Do
@@ -976,7 +998,7 @@ Public Function TlsReceive(uCtx As UcsTlsContext, baInput() As Byte, ByVal lSize
                     Replace(Replace(ERR_UNEXPECTED_RESULT, "%1", "DecryptMessage"), "%2", "&H" & Hex$(hResult))
                 GoTo QH
             End Select
-            If .RecvPos = 0 Then
+            If .RecvPos = 0 Or .State < ucsTlsStatePostHandshake Then
                 Exit Do
             End If
         Loop
@@ -1000,11 +1022,18 @@ Public Function TlsSend(uCtx As UcsTlsContext, baPlainText() As Byte, ByVal lSiz
     
     On Error GoTo EH
     With uCtx
-        If .State = ucsTlsStateClosed Or .hTlsContext = 0 Then
+        If .State < ucsTlsStatePostHandshake Or .hTlsContext = 0 Or .TlsSizes.cbMaximumMessage <= 0 Then
             pvTlsSetLastError uCtx, vbObjectError, MODULE_NAME & "." & FUNC_NAME, ERR_CONNECTION_CLOSED
             GoTo QH
         End If
         pvTlsClearLastError uCtx
+        If lSize < 0 Then
+            lSize = pvArraySize(baPlainText)
+        End If
+        If lSize = 0 Then
+            TlsSend = True
+            GoTo QH
+        End If
         '--- figure out upper bound of total output and reserve space in baOutput
         lIdx = (lSize + .TlsSizes.cbMaximumMessage - 1) \ .TlsSizes.cbMaximumMessage
         pvWriteReserved baOutput, lOutputPos, .TlsSizes.cbHeader * lIdx + lSize + .TlsSizes.cbTrailer * lIdx
@@ -1081,7 +1110,7 @@ Public Function TlsShutdown(uCtx As UcsTlsContext, baOutput() As Byte, lPos As L
     Dim sApiSource      As String
     Dim lContextAttr    As Long
     
-    On Error GoTo QH
+    On Error GoTo EH
     With uCtx
         If .State = ucsTlsStateClosed Or .State = ucsTlsStateShutdown Then
             '--- success
@@ -1116,6 +1145,12 @@ Public Function TlsShutdown(uCtx As UcsTlsContext, baOutput() As Byte, lPos As L
             End If
         #End If
         If hResult < 0 Then
+            For lIdx = 0 To UBound(.OutBuffers)
+                If .OutBuffers(lIdx).pvBuffer <> 0 Then
+                    Call FreeContextBuffer(.OutBuffers(lIdx).pvBuffer)
+                    .OutBuffers(lIdx).pvBuffer = 0
+                End If
+            Next
             pvTlsSetLastError uCtx, hResult, MODULE_NAME & "." & FUNC_NAME & vbCrLf & sApiSource
             GoTo QH
         End If
@@ -1149,7 +1184,7 @@ Public Function TlsGetLastError(uCtx As UcsTlsContext, Optional LastErrNumber As
     LastErrNumber = uCtx.LastErrNumber
     LastErrSource = uCtx.LastErrSource
     TlsGetLastError = uCtx.LastError
-    If uCtx.LastAlertCode <> -1 Then
+    If uCtx.LastAlertCode > 0 Then
         TlsGetLastError = IIf(LenB(TlsGetLastError) <> 0, TlsGetLastError & ". ", vbNullString) & Replace(STR_FORMAT_ALERT, "%1", pvTlsGetLastAlert(uCtx))
     End If
 End Function
@@ -1311,12 +1346,14 @@ Private Function pvTlsBuildAlpnBuffer(baOutput() As Byte, ByVal lPos As Long, sA
     pvTlsBuildAlpnBuffer = lPos
 End Function
 
-Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, baInput() As Byte, ByVal lPos As Long) As Long
+Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, baInput() As Byte, ByVal lPos As Long, ByVal lBufSize As Long) As Long
     Const TLS_CONTENT_TYPE_HANDSHAKE                As Long = 22
     Const TLS_HANDSHAKE_TYPE_CLIENT_HELLO           As Long = 1
     Dim lValue          As Long
     Dim lSize           As Long
     Dim lEnd            As Long
+    Dim lExtEnd         As Long
+    Dim lNameEnd        As Long
     Dim baTemp()        As Byte
     Dim lExtType        As Long
     Dim lExtSize        As Long
@@ -1324,12 +1361,18 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, baInput()
     Dim lNameType       As Long
     Dim lNameSize       As Long
     
+    If lBufSize > pvArraySize(baInput) Then
+        lBufSize = pvArraySize(baInput)
+    End If
+    If lPos + 43 > lBufSize Then
+        GoTo QH
+    End If
     lPos = pvReadLong(baInput, lPos, lValue)            '--- content type
     If lValue <> TLS_CONTENT_TYPE_HANDSHAKE Then
         GoTo QH
     End If
     lPos = pvReadLong(baInput, lPos, lValue, Size:=2)   '--- protocol version
-    lPos = lPos + 2                                     '--- skip handshake message size
+    lPos = lPos + 2                                     '--- skip record length
     lPos = pvReadLong(baInput, lPos, lValue)            '--- handshake type
     If lValue <> TLS_HANDSHAKE_TYPE_CLIENT_HELLO Then
         GoTo QH
@@ -1337,32 +1380,60 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, baInput()
     lPos = lPos + 3                                     '--- skip size of client hello
     lPos = lPos + 2                                     '--- skip Client Version
     lPos = lPos + 32                                    '--- skip Client Random
+    If lPos + 1 > lBufSize Then
+        GoTo QH
+    End If
     lPos = pvReadLong(baInput, lPos, lSize, Size:=1)    '--- skip Session ID
     lPos = lPos + lSize
+    If lPos + 2 > lBufSize Then
+        GoTo QH
+    End If
     lPos = pvReadLong(baInput, lPos, lSize, Size:=2)    '--- skip Cipher Suites
     lPos = lPos + lSize
+    If lPos + 1 > lBufSize Then
+        GoTo QH
+    End If
     lPos = pvReadLong(baInput, lPos, lSize, Size:=1)    '--- skip Compression Methods
     lPos = lPos + lSize
+    If lPos + 2 > lBufSize Then
+        GoTo QH
+    End If
     lPos = pvReadLong(baInput, lPos, lSize, Size:=2)    '--- size of Extensions
     lEnd = lPos + lSize
-    Do While lPos < lEnd And lPos <= UBound(baInput)
+    If lEnd > lBufSize Then
+        lEnd = lBufSize
+    End If
+    Do While lPos + 4 <= lEnd
         lPos = pvReadLong(baInput, lPos, lExtType, Size:=2)
         lPos = pvReadLong(baInput, lPos, lExtSize, Size:=2)
+        lExtEnd = lPos + lExtSize
+        If lExtSize < 0 Or lExtEnd > lEnd Then
+            Exit Do
+        End If
         Select Case lExtType
         Case 0 '--- Extension -- Server Name
-            lNamePos = pvReadLong(baInput, lPos, lValue, Size:=2)
-            Do While lNamePos < lPos + lValue
-                lNamePos = pvReadLong(baInput, lNamePos, lNameType, Size:=1)
-                lNamePos = pvReadLong(baInput, lNamePos, lNameSize, Size:=2)
-                If lNameType = 0 Then '--- FQDN
-                    lNamePos = pvReadArray(baInput, lNamePos, baTemp, lNameSize)
-                    uCtx.SniRequested = StrConv(baTemp, vbUnicode)
-                Else
-                    lNamePos = lNamePos + lNameSize
+            If lPos + 2 <= lExtEnd Then
+                lNamePos = pvReadLong(baInput, lPos, lValue, Size:=2)
+                lNameEnd = lNamePos + lValue
+                If lNameEnd <= lExtEnd Then
+                    Do While lNamePos + 3 <= lNameEnd
+                        lNamePos = pvReadLong(baInput, lNamePos, lNameType, Size:=1)
+                        lNamePos = pvReadLong(baInput, lNamePos, lNameSize, Size:=2)
+                        If lNameSize < 0 Or lNamePos + lNameSize > lNameEnd Then
+                            Exit Do
+                        End If
+                        If lNameType = 0 Then '--- FQDN
+                            lNamePos = pvReadArray(baInput, lNamePos, baTemp, lNameSize)
+                            uCtx.SniRequested = StrConv(baTemp, vbUnicode)
+                            Exit Do
+                        Else
+                            lNamePos = lNamePos + lNameSize
+                        End If
+                    Loop
                 End If
-            Loop
+            End If
         End Select
-        lPos = lPos + lExtSize
+        lPos = lExtEnd
     Loop
 QH:
     pvTlsParseHandshakeClientHello = lPos
@@ -1436,7 +1507,7 @@ Private Function pvTlsImportToCertStore(cCerts As Collection, cPrivKey As Collec
         End If
     Next
     If pCertContext <> 0 Then
-        If cPrivKey.Count > 1 Then
+        If pvCollectionCount(cPrivKey) > 1 Then
             With cPrivKey
                 sKeyName = .Item(IDX_KEYNAME)
                 sProvName = .Item(IDX_PROVNAME)
@@ -1494,7 +1565,10 @@ Private Function pvTlsImportToCertStore(cCerts As Collection, cPrivKey As Collec
                     ErrRaise vbObjectError, , Replace(ERR_UNKNOWN_ECC_PRIVKEY, "%1", uPrivKeyInfo.AlgoObjId)
                 End Select
                 lBlobSize = uPublicKeyInfo.PublicKey.cbData - 1
-                uEccBlob.cbKey = UBound(uPrivKeyInfo.KeyBlob) + 1
+                uEccBlob.cbKey = pvArraySize(uPrivKeyInfo.KeyBlob)
+                If lBlobSize <= 0 Or uEccBlob.cbKey <= 0 Or lBlobSize + uEccBlob.cbKey > UBound(uEccBlob.Buffer) + 1 Then
+                    ErrRaise vbObjectError, FUNC_NAME, Replace(ERR_UNKNOWN_ECC_PRIVKEY, "%1", uPrivKeyInfo.AlgoObjId)
+                End If
                 Call CopyMemory(uEccBlob.Buffer(0), ByVal UnsignedAdd(uPublicKeyInfo.PublicKey.pbData, 1), lBlobSize)
                 Call CopyMemory(uEccBlob.Buffer(lBlobSize), uPrivKeyInfo.KeyBlob(0), uEccBlob.cbKey)
                 lBlobSize = 8 + lBlobSize + uEccBlob.cbKey
@@ -1626,6 +1700,7 @@ Private Function pvAsn1DecodePrivateKey(baPrivKey() As Byte, uRetVal As UcsKeyIn
     Dim lKeyPtr         As Long
     Dim lKeySize        As Long
     Dim lSize           As Long
+    Dim lOidPtr         As Long
     Dim uEccKeyInfo     As CRYPT_ECC_PRIVATE_KEY_INFO
     Dim hResult         As Long
     Dim sApiSource      As String
@@ -1633,12 +1708,20 @@ Private Function pvAsn1DecodePrivateKey(baPrivKey() As Byte, uRetVal As UcsKeyIn
     If CryptDecodeObjectEx(X509_ASN_ENCODING Or PKCS_7_ASN_ENCODING, PKCS_PRIVATE_KEY_INFO, baPrivKey(0), UBound(baPrivKey) + 1, CRYPT_DECODE_ALLOC_FLAG Or CRYPT_DECODE_NOCOPY_FLAG, 0, lPkiPtr, 0) <> 0 Then
         Debug.Assert lPkiPtr <> 0
         Call CopyMemory(uPrivKey, ByVal lPkiPtr, Len(uPrivKey))
+        uRetVal.AlgoObjId = pvToStringA(uPrivKey.Algorithm.pszObjId)
+        If uRetVal.AlgoObjId = szOID_ECC_PUBLIC_KEY Then
+            If CryptDecodeObjectEx(X509_ASN_ENCODING Or PKCS_7_ASN_ENCODING, X509_ECC_PRIVATE_KEY, ByVal uPrivKey.PrivateKey.pbData, uPrivKey.PrivateKey.cbData, CRYPT_DECODE_ALLOC_FLAG Or CRYPT_DECODE_NOCOPY_FLAG, 0, lKeyPtr, 0) = 0 Then
+                hResult = Err.LastDllError
+                sApiSource = "CryptDecodeObjectEx(X509_ECC_PRIVATE_KEY)"
+                GoTo QH
+            End If
+            GoTo DecodeEcc
+        End If
         If CryptDecodeObjectEx(X509_ASN_ENCODING Or PKCS_7_ASN_ENCODING, PKCS_RSA_PRIVATE_KEY, ByVal uPrivKey.PrivateKey.pbData, uPrivKey.PrivateKey.cbData, CRYPT_DECODE_ALLOC_FLAG Or CRYPT_DECODE_NOCOPY_FLAG, 0, lKeyPtr, lKeySize) = 0 Then
             hResult = Err.LastDllError
             sApiSource = "CryptDecodeObjectEx(PKCS_RSA_PRIVATE_KEY)"
             GoTo QH
         End If
-        uRetVal.AlgoObjId = pvToStringA(uPrivKey.Algorithm.pszObjId)
         GoTo DecodeRsa
     ElseIf CryptDecodeObjectEx(X509_ASN_ENCODING Or PKCS_7_ASN_ENCODING, PKCS_RSA_PRIVATE_KEY, baPrivKey(0), UBound(baPrivKey) + 1, CRYPT_DECODE_ALLOC_FLAG Or CRYPT_DECODE_NOCOPY_FLAG, 0, lKeyPtr, lKeySize) <> 0 Then
         uRetVal.AlgoObjId = szOID_RSA_RSA
@@ -1649,9 +1732,24 @@ DecodeRsa:
         Debug.Assert UBound(uRetVal.KeyBlob) + 1 >= 16
         Call CopyMemory(uRetVal.BitLen, uRetVal.KeyBlob(12), 4)
     ElseIf CryptDecodeObjectEx(X509_ASN_ENCODING Or PKCS_7_ASN_ENCODING, X509_ECC_PRIVATE_KEY, baPrivKey(0), UBound(baPrivKey) + 1, CRYPT_DECODE_ALLOC_FLAG Or CRYPT_DECODE_NOCOPY_FLAG, 0, lKeyPtr, 0) <> 0 Then
+DecodeEcc:
         Debug.Assert lKeyPtr <> 0
         Call CopyMemory(uEccKeyInfo, ByVal lKeyPtr, Len(uEccKeyInfo))
         uRetVal.AlgoObjId = pvToStringA(uEccKeyInfo.szCurveOid)
+        If LenB(uRetVal.AlgoObjId) = 0 And uPrivKey.Algorithm.Parameters.cbData > 0 Then
+            If CryptDecodeObjectEx(X509_ASN_ENCODING Or PKCS_7_ASN_ENCODING, X509_OBJECT_IDENTIFIER, ByVal uPrivKey.Algorithm.Parameters.pbData, uPrivKey.Algorithm.Parameters.cbData, CRYPT_DECODE_ALLOC_FLAG Or CRYPT_DECODE_NOCOPY_FLAG, 0, lOidPtr, 0) <> 0 Then
+                Call CopyMemory(lSize, ByVal lOidPtr, LenB(lSize))
+                uRetVal.AlgoObjId = pvToStringA(lSize)
+                Call LocalFree(lOidPtr)
+            End If
+        End If
+        If LenB(uRetVal.AlgoObjId) = 0 Then
+            Select Case uEccKeyInfo.PrivateKey.cbData
+            Case 32: uRetVal.AlgoObjId = szOID_ECC_CURVE_P256
+            Case 48: uRetVal.AlgoObjId = szOID_ECC_CURVE_P384
+            Case 66: uRetVal.AlgoObjId = szOID_ECC_CURVE_P521
+            End Select
+        End If
         pvArrayAllocate uRetVal.KeyBlob, uEccKeyInfo.PrivateKey.cbData, FUNC_NAME & ".uRetVal.KeyBlob"
         Debug.Assert uEccKeyInfo.PrivateKey.pbData <> 0
         Call CopyMemory(uRetVal.KeyBlob(0), ByVal uEccKeyInfo.PrivateKey.pbData, uEccKeyInfo.PrivateKey.cbData)
@@ -1821,7 +1919,9 @@ Private Function pvGetRandomString(Optional Size As Long = 16, Optional Delimite
     Dim lIdx                As Long
     
     ReDim baBuffer(0 To Size - 1) As Byte
-    Call RtlGenRandom(baBuffer(0), Size)
+    If RtlGenRandom(baBuffer(0), Size) = 0 Then
+        ErrRaise vbObjectError, MODULE_NAME & ".pvGetRandomString", "RtlGenRandom failed"
+    End If
     ReDim aText(0 To UBound(baBuffer)) As String
     For lIdx = 0 To UBound(baBuffer)
         aText(lIdx) = Right$("0" & Hex$(baBuffer(lIdx)), 2)
@@ -1876,19 +1976,23 @@ End Function
 
 Private Function pvPatchMethodTrampoline(ByVal Pfn As Long, ByVal lMethodIdx As Long) As Boolean
     Dim bInIDE          As Boolean
+    Dim lOldProtect     As Long
 
     Debug.Assert pvSetTrue(bInIDE)
     If bInIDE Then
         '--- note: IDE is not large-address aware
         Call CopyMemory(Pfn, ByVal Pfn + &H16, 4)
     Else
-        Call VirtualProtect(Pfn, 12, PAGE_EXECUTE_READWRITE, 0)
+        Call VirtualProtect(Pfn, 12, PAGE_EXECUTE_READWRITE, lOldProtect)
     End If
     ' 0: 8B 44 24 04          mov         eax,dword ptr [esp+4]
     ' 4: 8B 00                mov         eax,dword ptr [eax]
     ' 6: FF A0 00 00 00 00    jmp         dword ptr [eax+lMethodIdx*4]
     Call CopyMemory(ByVal Pfn, -684575231150992.4725@, 8)
     Call CopyMemory(ByVal (Pfn Xor &H80000000) + 8 Xor &H80000000, lMethodIdx * 4, 4)
+    If Not bInIDE And lOldProtect <> 0 Then
+        Call VirtualProtect(Pfn, 12, lOldProtect, lOldProtect)
+    End If
     '--- success
     pvPatchMethodTrampoline = True
 End Function
