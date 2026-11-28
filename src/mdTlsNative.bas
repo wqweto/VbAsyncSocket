@@ -157,7 +157,9 @@ Private Declare Function CryptGetDefaultProviderW Lib "advapi32" (ByVal dwProvTy
 Private Declare Function RtlGenRandom Lib "advapi32" Alias "SystemFunction036" (RandomBuffer As Any, ByVal RandomBufferLength As Long) As Long
 '--- ncrypt
 Private Declare Function NCryptOpenStorageProvider Lib "ncrypt" (phProvider As Long, ByVal pszProviderName As Long, ByVal dwFlags As Long) As Long
+Private Declare Function NCryptOpenKey Lib "ncrypt" (ByVal hProvider As Long, phKey As Long, ByVal pszKeyName As Long, ByVal dwLegacyKeySpec As Long, ByVal dwFlags As Long) As Long
 Private Declare Function NCryptImportKey Lib "ncrypt" (ByVal hProvider As Long, ByVal hImportKey As Long, ByVal pszBlobType As Long, pParameterList As Any, phKey As Long, pbData As Any, ByVal cbData As Long, ByVal dwFlags As Long) As Long
+Private Declare Function NCryptDeleteKey Lib "ncrypt" (ByVal hKey As Long, ByVal dwFlags As Long) As Long
 Private Declare Function NCryptFreeObject Lib "ncrypt" (ByVal hObject As Long) As Long
 
 Private Type SCHANNEL_CRED
@@ -423,6 +425,8 @@ Public Type UcsTlsContext
     '--- I/O buffers
     RecvBuffer()        As Byte
     RecvPos             As Long
+    TempKeyName         As String
+    TempKeyIsCng        As Boolean
 #If ImplCaptureTraffic <> 0 Then
     TrafficDump         As Collection
 #End If
@@ -548,6 +552,7 @@ Public Function TlsTerminate(uCtx As UcsTlsContext)
             Call FreeCredentialsHandle(.hTlsCredentials)
             .hTlsCredentials = 0
         End If
+        pvTlsDeleteTempKey uCtx
     End With
 End Function
 
@@ -563,6 +568,7 @@ Public Function TlsHandshake(uCtx As UcsTlsContext, baInput() As Byte, ByVal lSi
     Dim lPtr            As Long
     Dim oCallback       As Object
     Dim sKeyName        As String
+    Dim bIsCng          As Boolean
     Dim pCertContext    As Long
     Dim aCred(0 To 0)   As Long
     Dim uIssuerInfo     As SecPkgContext_IssuerListInfoEx
@@ -640,13 +646,24 @@ RetryCredentials:
             uCred.dwFlags = uCred.dwFlags Or SCH_CRED_NO_DEFAULT_CREDS          ' Prevent Schannel from attempting to automatically supply a certificate chain for client authentication.
             uCred.dwFlags = uCred.dwFlags Or SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT ' Force TLS certificate status request extension (commonly known as OCSP stapling) to be sent on Vista or later
             If pvCollectionCount(cCerts) > 0 Then
-                If pvTlsImportToCertStore(cCerts, cPrivKey, sKeyName, pCertContext) Then
+                pvTlsDeleteTempKey uCtx
+                sKeyName = vbNullString
+                bIsCng = False
+                If pvTlsImportToCertStore(cCerts, cPrivKey, sKeyName, bIsCng, pCertContext) Then
+                    .TempKeyName = sKeyName
+                    .TempKeyIsCng = bIsCng
+                    sKeyName = vbNullString
                     If pCertContext <> 0 Then
                         aCred(uCred.cCreds) = pCertContext
                         uCred.cCreds = uCred.cCreds + 1
                         uCred.paCred = VarPtr(aCred(0))
                         .ContextReq = .ContextReq Or ISC_REQ_USE_SUPPLIED_CREDS     ' Schannel must not attempt to supply credentials for the client automatically.
                     End If
+                ElseIf LenB(sKeyName) <> 0 Then
+                    .TempKeyName = sKeyName
+                    .TempKeyIsCng = bIsCng
+                    sKeyName = vbNullString
+                    pvTlsDeleteTempKey uCtx
                 End If
             End If
             hResult = -1
@@ -674,6 +691,7 @@ RetryCredentials:
                 hResult = AcquireCredentialsHandle(0, StrPtr(UNISP_NAME), IIf(.IsServer, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND), 0, uCred, 0, 0, .hTlsCredentials, 0)
             End If
             If hResult < 0 Then
+                pvTlsDeleteTempKey uCtx
                 pvTlsSetLastError uCtx, hResult, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "AcquireCredentialsHandle", AlertCode:=.LastAlertCode
                 GoTo QH
             End If
@@ -835,6 +853,7 @@ RetryCredentials:
                         If oCallback.FireOnCertificate(cIssuers) Then
                             Call FreeCredentialsHandle(.hTlsCredentials)
                             .hTlsCredentials = 0
+                            pvTlsDeleteTempKey uCtx
                         End If
                     ElseIf (.ContextReq And ISC_REQ_USE_SUPPLIED_CREDS) = 0 Then
                         .ContextReq = .ContextReq Or ISC_REQ_USE_SUPPLIED_CREDS
@@ -860,8 +879,10 @@ QH:
     If pCertContext <> 0 Then
         Call CertFreeCertificateContext(pCertContext)
     End If
-    If LenB(sKeyName) Then
-        Call CryptAcquireContext(0, StrPtr(sKeyName), 0, PROV_RSA_FULL, CRYPT_DELETEKEYSET)
+    If LenB(sKeyName) <> 0 Then
+        uCtx.TempKeyName = sKeyName
+        uCtx.TempKeyIsCng = bIsCng
+        pvTlsDeleteTempKey uCtx
     End If
     Exit Function
 EH:
@@ -1347,7 +1368,31 @@ QH:
     pvTlsParseHandshakeClientHello = lPos
 End Function
 
-Private Function pvTlsImportToCertStore(cCerts As Collection, cPrivKey As Collection, sOutKeyName As String, pOutCertContext As Long) As Boolean
+Private Sub pvTlsDeleteTempKey(uCtx As UcsTlsContext)
+    Dim hNProv          As Long
+    Dim hNKey           As Long
+    
+    With uCtx
+        If LenB(.TempKeyName) <> 0 Then
+            If .TempKeyIsCng Then
+                If NCryptOpenStorageProvider(hNProv, StrPtr(MS_KEY_STORAGE_PROVIDER), 0) >= 0 Then
+                    If NCryptOpenKey(hNProv, hNKey, StrPtr(.TempKeyName), 0, 0) >= 0 Then
+                        If NCryptDeleteKey(hNKey, 0) < 0 Then
+                            Call NCryptFreeObject(hNKey)
+                        End If
+                    End If
+                    Call NCryptFreeObject(hNProv)
+                End If
+            Else
+                Call CryptAcquireContext(0, StrPtr(.TempKeyName), 0, PROV_RSA_FULL, CRYPT_DELETEKEYSET)
+            End If
+            .TempKeyName = vbNullString
+            .TempKeyIsCng = False
+        End If
+    End With
+End Sub
+
+Private Function pvTlsImportToCertStore(cCerts As Collection, cPrivKey As Collection, sOutKeyName As String, bOutIsCng As Boolean, pOutCertContext As Long) As Boolean
     Const FUNC_NAME     As String = "pvTlsImportToCertStore"
     Const IDX_KEYNAME   As Long = 1
     Const IDX_PROVNAME  As Long = 2
@@ -1468,6 +1513,8 @@ Private Function pvTlsImportToCertStore(cCerts As Collection, cPrivKey As Collec
                     sApiSource = "NCryptImportKey"
                     GoTo QH
                 End If
+                sOutKeyName = sKeyName
+                bOutIsCng = True
             Case Else
                 ErrRaise vbObjectError, , Replace(ERR_UNKNOWN_PUBKEY, "%1", pvToStringA(uPublicKeyInfo.Algorithm.pszObjId))
             End Select
