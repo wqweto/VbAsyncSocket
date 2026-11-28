@@ -291,6 +291,7 @@ Private Const TLS_COMPRESS_NULL                         As Long = 0
 Private Const TLS_SERVER_NAME_TYPE_HOSTNAME             As Long = 0
 Private Const TLS_MAX_PLAINTEXT_RECORD_SIZE             As Long = 16384
 Private Const TLS_MAX_ENCRYPTED_RECORD_SIZE             As Long = TLS_MAX_PLAINTEXT_RECORD_SIZE + 1 + 255 '-- 1 byte content type + 255 bytes AEAD padding
+Private Const TLS_MAX_HANDSHAKE_SIZE                    As Long = 262144
 Private Const TLS_HELLO_RANDOM_SIZE                     As Long = 32
 Private Const TLS_LEGACY_SECRET_SIZE                    As Long = 48
 Private Const TLS_LEGACY_SESSIONID_SIZE                 As Long = 32
@@ -1835,6 +1836,9 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
                     If lEnd - uInput.Pos > TLS_MAX_PLAINTEXT_RECORD_SIZE + 1 Then
                         GoTo RecordOverflow
                     End If
+                    If lEnd <= uInput.Pos Then
+                        GoTo UnexpectedRecordType
+                    End If
                     '--- trim zero padding at the end of decrypted record
                     Do While lEnd > uInput.Pos
                         lEnd = lEnd - 1
@@ -1843,6 +1847,9 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
                         End If
                     Loop
                     lRecordType = uInput.Data(lEnd)
+                    If lRecordType = 0 Then
+                        GoTo UnexpectedRecordType
+                    End If
                 ElseIf .MacSize > 0 Then
                     lBad = 0
                     If Not .RemoteEncryptThenMac Then
@@ -1937,6 +1944,9 @@ Unencrypted:
                     eAlertCode = uInput.Data(uInput.Pos + 1)
                     GoTo QH
                 Case TLS_ALERT_LEVEL_WARNING
+                    If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And .MessBuffer.Size > 0 Then
+                        GoTo UnexpectedRecordType
+                    End If
                     .LastAlertCode = uInput.Data(uInput.Pos + 1)
                     #If ImplUseDebugLog Then
                         DebugLog MODULE_NAME, FUNC_NAME, pvTlsGetLastAlert(uCtx) & " (TLS_ALERT_LEVEL_WARNING)"
@@ -1949,13 +1959,10 @@ Unencrypted:
                 If uInput.Pos = lEnd Then
                     GoTo UnexpectedRecordSize
                 End If
-                If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
-                    '--- RFC 8446 section 5.1: Handshake messages MUST NOT be interleaved with other record types
-                    If .PrevRecordType <> 0 And .PrevRecordType <> lRecordType Then
-                        GoTo UnexpectedRecordType
-                    End If
-                End If
                 If .MessBuffer.Size > 0 Then
+                    If .MessBuffer.Size + (lEnd - uInput.Pos) > TLS_MAX_HANDSHAKE_SIZE Then
+                        GoTo RecordOverflow
+                    End If
                     pvBufferWriteBlob .MessBuffer, VarPtr(uInput.Data(uInput.Pos)), lEnd - uInput.Pos
                     If Not pvTlsParseHandshake(uCtx, .MessBuffer, .MessBuffer.Size, sError, eAlertCode) Then
                         GoTo QH
@@ -1964,22 +1971,29 @@ Unencrypted:
                         Erase .MessBuffer.Data
                         .MessBuffer.Size = 0
                         .MessBuffer.Pos = 0
+                    ElseIf .MessBuffer.Pos > 0 Then
+                        lPos = .MessBuffer.Size - .MessBuffer.Pos
+                        Call CopyMemory(.MessBuffer.Data(0), .MessBuffer.Data(.MessBuffer.Pos), lPos)
+                        .MessBuffer.Size = lPos
+                        .MessBuffer.Pos = 0
                     End If
                 Else
                     If Not pvTlsParseHandshake(uCtx, uInput, lEnd, sError, eAlertCode) Then
                         GoTo QH
                     End If
                     If uInput.Pos < lEnd Then
+                        If lEnd - uInput.Pos > TLS_MAX_HANDSHAKE_SIZE Then
+                            GoTo RecordOverflow
+                        End If
                         pvBufferWriteBlob .MessBuffer, VarPtr(uInput.Data(uInput.Pos)), lEnd - uInput.Pos
                         .MessBuffer.Pos = 0
                     End If
                 End If
             Case TLS_CONTENT_TYPE_APPDATA
-                If .State < ucsTlsStatePostHandshake Or pvArraySize(.RemoteTrafficKey) = 0 Then
+                If .State < ucsTlsStatePostHandshake Or pvArraySize(.RemoteTrafficKey) = 0 Or .MessBuffer.Size > 0 Then
                     GoTo UnexpectedRecordType
                 End If
                 pvBufferWriteBlob .DecrBuffer, VarPtr(uInput.Data(uInput.Pos)), lEnd - uInput.Pos
-                .PrevRecordType = lRecordType
             Case Else
                 GoTo UnexpectedRecordType
             End Select
@@ -2135,16 +2149,27 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                                 If lExtSize < 2 Then
                                     GoTo InvalidSize
                                 End If
-                                Set .RemoteSupportedGroups = New Collection
-                                Do While uInput.Pos + 1 < lExtEnd
-                                    pvBufferReadLong uInput, lExchGroup, Size:=2
-                                    .RemoteSupportedGroups.Add lExchGroup, "#" & lExchGroup
-                                Loop
+                                pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lStringSize
+                                    If uInput.Pos + lStringSize <> lExtEnd Or lStringSize = 0 Or lStringSize Mod 2 <> 0 Then
+                                        GoTo InvalidSize
+                                    End If
+                                    Set .RemoteSupportedGroups = New Collection
+                                    Do While uInput.Pos + 1 < lExtEnd
+                                        pvBufferReadLong uInput, lExchGroup, Size:=2
+                                        If Not SearchCollection(.RemoteSupportedGroups, "#" & lExchGroup) Then
+                                            .RemoteSupportedGroups.Add lExchGroup, "#" & lExchGroup
+                                        End If
+                                    Loop
+                                pvBufferReadBlockEnd uInput
                             Case Else
                                 uInput.Pos = uInput.Pos + lExtSize
                             End Select
                         pvBufferReadBlockEnd uInput
                     Loop
+                    If uInput.Pos <> lBlockEnd Then
+                        lExtType = -1
+                        GoTo InvalidSize
+                    End If
                     pvBufferReadBlockEnd uInput
                 Case TLS_HANDSHAKE_CERTIFICATE
                     If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
@@ -2185,7 +2210,7 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                                 If lBlockEnd > lCertEnd Then
                                     GoTo InvalidSize
                                 End If
-                                Do While uInput.Pos + 1 < lBlockEnd
+                                Do While uInput.Pos + 3 < lBlockEnd
                                     pvBufferReadLong uInput, lExtType, Size:=2
                                     #If ImplUseDebugLog Then
 '                                        DebugLog MODULE_NAME, FUNC_NAME, "CertificateExtensions " & pvTlsGetExtensionName(lExtType)
@@ -2203,10 +2228,17 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                                         End Select
                                     pvBufferReadBlockEnd uInput
                                 Loop
+                                If uInput.Pos <> lBlockEnd Then
+                                    lExtType = -1
+                                    GoTo InvalidSize
+                                End If
                                 pvBufferReadBlockEnd uInput
                                 .RemoteCertStatuses.Add baCert
                             End If
                         Loop
+                        If uInput.Pos <> lCertEnd Then
+                            GoTo InvalidSize
+                        End If
                     pvBufferReadBlockEnd uInput
                 Case TLS_HANDSHAKE_CERTIFICATE_VERIFY
                     If uInput.Pos + 2 > lMessageEnd Then
@@ -2288,7 +2320,7 @@ Private Function pvTlsParseHandshake(uCtx As UcsTlsContext, uInput As UcsBuffer,
                     uInput.Pos = uInput.Pos + lMessageSize
                     Set .RemoteTickets = New Collection
                 Case TLS_HANDSHAKE_CERTIFICATE_REQUEST
-                    If Not pvTlsParseHandshakeCertificateRequest(uCtx, uInput, sError, eAlertCode) Then
+                    If Not pvTlsParseHandshakeCertificateRequest(uCtx, uInput, lMessageEnd, sError, eAlertCode) Then
                         GoTo QH
                     End If
                 Case TLS_HANDSHAKE_CERTIFICATE_STATUS
@@ -2505,6 +2537,7 @@ RenegotiateClientHello:
                     .State = ucsTlsStateExpectClientFinished
                 Case TLS_HANDSHAKE_CERTIFICATE
                     '--- ToDo: impl
+                    uInput.Pos = lMessageEnd
                 Case Else
                     GoTo UnexpectedMessageType
                 End Select
@@ -2536,6 +2569,7 @@ RenegotiateClientHello:
                     .State = ucsTlsStatePostHandshake
                 Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12, TLS_HANDSHAKE_CERTIFICATE_VERIFY, -1)
                     '--- ToDo: impl
+                    uInput.Pos = lMessageEnd
                 Case Else
                     GoTo UnexpectedMessageType
                 End Select
@@ -2627,7 +2661,7 @@ RenegotiateClientHello:
                     End If
                     pvTlsDeriveKeyUpdate uCtx, lRequestUpdate <> 0
                 Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And Not .IsServer, TLS_HANDSHAKE_CERTIFICATE_REQUEST, -1)
-                    If Not pvTlsParseHandshakeCertificateRequest(uCtx, uInput, sError, eAlertCode) Then
+                    If Not pvTlsParseHandshakeCertificateRequest(uCtx, uInput, lMessageEnd, sError, eAlertCode) Then
                         GoTo QH
                     End If
                     pvTlsBuildClientHandshakeFinished uCtx, .SendBuffer
@@ -2724,6 +2758,9 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
         pvTlsGetHelloRetryRandom m_baHelloRetryRandom
     End If
     With uCtx
+        If uInput.Pos + 2 + TLS_HELLO_RANDOM_SIZE + 1 > lInputEnd Then
+            GoTo InvalidSize
+        End If
         pvBufferReadLong uInput, .RemoteProtocolVersion, Size:=2
         If .RemoteProtocolVersion <> TLS_PROTOCOL_VERSION_TLS12 Then
             GoTo UnsupportedProtocol
@@ -2740,19 +2777,33 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
             .HelloRetryRequest = (StrConv(.RemoteExchRandom, vbUnicode) = StrConv(m_baHelloRetryRandom, vbUnicode))
         End If
         pvBufferReadBlockStart uInput, BlockSize:=lBlockSize
+            If uInput.Pos + lBlockSize > lInputEnd Or lBlockSize > TLS_LEGACY_SESSIONID_SIZE Then
+                GoTo InvalidSize
+            End If
             pvBufferReadArray uInput, .RemoteSessionID, lBlockSize
         pvBufferReadBlockEnd uInput
+        If uInput.Pos + 3 > lInputEnd Then
+            GoTo InvalidSize
+        End If
         pvBufferReadLong uInput, lCipherSuite, Size:=2
         If .HelloRetryRequest Then
             .HelloRetryCipherSuite = lCipherSuite
         End If
         pvBufferReadLong uInput, lLegacyCompress
-        Debug.Assert lLegacyCompress = 0
+        If lLegacyCompress <> 0 Then
+            GoTo InvalidCompression
+        End If
         Set .RemoteExtensions = New Collection
         Erase .RemoteLegacyRenegInfo
         If uInput.Pos < lInputEnd Then
+            If uInput.Pos + 2 > lInputEnd Then
+                GoTo InvalidSize
+            End If
             pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lBlockSize
                 lBlockEnd = uInput.Pos + lBlockSize
+                If lBlockEnd <> lInputEnd Then
+                    GoTo InvalidSize
+                End If
                 Do While uInput.Pos + 3 < lBlockEnd
                     pvBufferReadLong uInput, lExtType, Size:=2
                     #If ImplUseDebugLog Then
@@ -2849,6 +2900,10 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
                         End If
                     pvBufferReadBlockEnd uInput
                 Loop
+                If uInput.Pos <> lBlockEnd Then
+                    lExtType = -1
+                    GoTo InvalidSize
+                End If
             pvBufferReadBlockEnd uInput
         End If
         '--- enforce negotiated protocol version and offered cipher suite policy
@@ -2937,6 +2992,10 @@ UnsupportedProtocol:
     GoTo QH
 UnsupportedCipherSuite:
     sError = Replace(ERR_UNSUPPORTED_CIPHER_SUITE, "%1", pvTlsGetCipherSuiteName(lCipherSuite))
+    eAlertCode = uscTlsAlertIllegalParameter
+    GoTo QH
+InvalidCompression:
+    sError = Replace(ERR_INVALID_COMPRESSION, "%1", lLegacyCompress)
     eAlertCode = uscTlsAlertIllegalParameter
     GoTo QH
 EH:
@@ -3253,7 +3312,9 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
                                             End If
                                         End Select
                                     End If
-                                    .RemoteSupportedGroups.Add lExchGroup, "#" & lExchGroup
+                                    If Not SearchCollection(.RemoteSupportedGroups, "#" & lExchGroup) Then
+                                        .RemoteSupportedGroups.Add lExchGroup, "#" & lExchGroup
+                                    End If
                                 Loop
                                 If uInput.Pos <> lExtEnd Then
                                     GoTo InvalidSize
@@ -3447,7 +3508,7 @@ EH:
     Resume QH
 End Function
 
-Private Function pvTlsParseHandshakeCertificateRequest(uCtx As UcsTlsContext, uInput As UcsBuffer, sError As String, eAlertCode As UcsTlsAlertDescriptionsEnum) As Boolean
+Private Function pvTlsParseHandshakeCertificateRequest(uCtx As UcsTlsContext, uInput As UcsBuffer, ByVal lInputEnd As Long, sError As String, eAlertCode As UcsTlsAlertDescriptionsEnum) As Boolean
     Dim lSignatureScheme As Long
     Dim lSize           As Long
     Dim lEnd            As Long
@@ -3468,21 +3529,21 @@ Private Function pvTlsParseHandshakeCertificateRequest(uCtx As UcsTlsContext, uI
     lExtType = -1
     With uCtx
         If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
-            If uInput.Pos + 1 > uInput.Size Then
+            If uInput.Pos + 1 > lInputEnd Then
                 GoTo InvalidSize
             End If
             pvBufferReadBlockStart uInput, Size:=1, BlockSize:=lSize
-                If uInput.Pos + lSize > uInput.Size Then
+                If uInput.Pos + lSize > lInputEnd Then
                     GoTo InvalidSize
                 End If
                 pvBufferReadArray uInput, .CertRequestContext, lSize
             pvBufferReadBlockEnd uInput
-            If uInput.Pos + 2 > uInput.Size Then
+            If uInput.Pos + 2 > lInputEnd Then
                 GoTo InvalidSize
             End If
             pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lSize
                 lEnd = uInput.Pos + lSize
-                If lEnd > uInput.Size Then
+                If lEnd <> lInputEnd Then
                     GoTo InvalidSize
                 End If
                 Do While uInput.Pos + 3 < lEnd
@@ -3498,7 +3559,7 @@ Private Function pvTlsParseHandshakeCertificateRequest(uCtx As UcsTlsContext, uI
                                 GoTo InvalidSize
                             End If
                             pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lBlockSize
-                                If uInput.Pos + lBlockSize <> lExtEnd Or lBlockSize = 0 Then
+                                If uInput.Pos + lBlockSize <> lExtEnd Or lBlockSize = 0 Or lBlockSize Mod 2 <> 0 Then
                                     GoTo InvalidSize
                                 End If
                                 pvBufferReadArray uInput, baSignatureSchemes, lBlockSize
@@ -3522,39 +3583,46 @@ Private Function pvTlsParseHandshakeCertificateRequest(uCtx As UcsTlsContext, uI
                                         .CertRequestCaDn.Add baDName
                                     pvBufferReadBlockEnd uInput
                                 Loop
+                                If uInput.Pos <> lBlockEnd Then
+                                    GoTo InvalidSize
+                                End If
                             pvBufferReadBlockEnd uInput
                         Case Else
                             uInput.Pos = uInput.Pos + lExtSize
                         End Select
                     pvBufferReadBlockEnd uInput
                 Loop
+                If uInput.Pos <> lEnd Then
+                    lExtType = -1
+                    GoTo InvalidSize
+                End If
             pvBufferReadBlockEnd uInput
         End If
         If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 Then
-            If uInput.Pos + 1 > uInput.Size Then
+            If uInput.Pos + 1 > lInputEnd Then
                 GoTo InvalidSize
             End If
             pvBufferReadBlockStart uInput, Size:=1, BlockSize:=lSize
-                If uInput.Pos + lSize > uInput.Size Then
+                If uInput.Pos + lSize > lInputEnd Then
                     GoTo InvalidSize
                 End If
                 uInput.Pos = uInput.Pos + lSize '--- skip certificate_types
             pvBufferReadBlockEnd uInput
-            If uInput.Pos + 2 > uInput.Size Then
+            If uInput.Pos + 2 > lInputEnd Then
                 GoTo InvalidSize
             End If
             pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lSize
-                If uInput.Pos + lSize > uInput.Size Or lSize = 0 Then
+                If uInput.Pos + lSize > lInputEnd Or lSize = 0 Or lSize Mod 2 <> 0 Then
                     GoTo InvalidSize
                 End If
                 pvBufferReadArray uInput, baSignatureSchemes, lSize
             pvBufferReadBlockEnd uInput
-            If uInput.Pos + 2 > uInput.Size Then
+            If uInput.Pos + 2 > lInputEnd Then
                 GoTo InvalidSize
             End If
             pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lSize
                 lEnd = uInput.Pos + lSize
-                If lEnd > uInput.Size Then
+                If lEnd <> lInputEnd Then
                     GoTo InvalidSize
                 End If
                 Set .CertRequestCaDn = New Collection
@@ -3567,6 +3635,9 @@ Private Function pvTlsParseHandshakeCertificateRequest(uCtx As UcsTlsContext, uI
                         .CertRequestCaDn.Add baDName
                     pvBufferReadBlockEnd uInput
                 Loop
+                If uInput.Pos <> lEnd Then
+                    GoTo InvalidSize
+                End If
             pvBufferReadBlockEnd uInput
         End If
         Do
@@ -3575,7 +3646,7 @@ Private Function pvTlsParseHandshakeCertificateRequest(uCtx As UcsTlsContext, uI
             End If
             .CertRequestSignatureScheme = -1
             lSigPos = 0
-            Do While lSigPos < pvArraySize(baSignatureSchemes)
+            Do While lSigPos + 1 < pvArraySize(baSignatureSchemes)
                 lSignatureScheme = baSignatureSchemes(lSigPos) * &H100& + baSignatureSchemes(lSigPos + 1)
                 lSigPos = lSigPos + 2
                 If pvTlsMatchSignatureScheme(uCtx, lSignatureScheme, uKeyInfo) Then
