@@ -238,7 +238,7 @@ Private Sub ctxWinsock_Connect()
     
         ctxWinsock.SendData "POST / HTTP/1.0" & vbCrLf & _
             "Host: " & g_sHost & vbCrLf & _
-            "Content-lenght: " & LenB(sMessage) & vbCrLf & vbCrLf & _
+            "Content-Length: " & LenB(StrConv(sMessage, vbFromUnicode)) & vbCrLf & vbCrLf & _
             sMessage
     
     Case QUERY_GET

@@ -23,14 +23,13 @@ With CreateObject("HttpRequest.cHttpRequest")
 
 '   msgbox "RESPONSE : " & .responseText
   If .Status = 200 Then
-      Dim y, html : Set html = CreateObject("htmlfile")
-      Dim w : Set w = html.parentWindow
-      w.execScript "var json=" & .responseText & ";var e=new Enumerator(json.data);", "JScript"
-      While Not w.e.atEnd()
-          Set y = w.e.item()
-          userid=y.id
-          w.e.moveNext
-      Wend
+      Dim re, matches
+      Set re = CreateObject("VBScript.RegExp")
+      re.Pattern = """id""\s*:\s*""([0-9A-Za-z_-]+)"""
+      Set matches = re.Execute(.responseText)
+      If matches.Count > 0 Then
+          userid = matches(0).SubMatches(0)
+      End If
   End If
 End With
 

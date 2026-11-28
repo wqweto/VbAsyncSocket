@@ -212,17 +212,28 @@ Private Sub ctxServer_DataArrival(Index As Integer, ByVal bytesTotal As Long)
     sBody = txtBody.Text
     sContent = "HTTP/1.1 200 OK" & vbCrLf & _
         "Content-Type: text/plain; charset=windows-1251" & vbCrLf & _
-        "Content-Length: " & Len(sBody) & vbCrLf & _
+        "Content-Length: " & LenB(StrConv(sBody, vbFromUnicode)) & vbCrLf & _
         "Connection: close" & vbCrLf & vbCrLf & _
-        sBody & vbCrLf & vbCrLf
+        sBody
     
     ctxServer(Index).SendData sContent
+End Sub
+
+Private Sub ctxServer_SendComplete(Index As Integer)
+    DebugToConsole "ctxServer_SendComplete", Index
     ctxServer(Index).Close_
+    If Index > 0 Then
+        On Error Resume Next
+        Unload ctxServer(Index)
+    End If
 End Sub
 
 Private Sub ctxServer_CloseEvent(Index As Integer)
     DebugToConsole "ctxServer_CloseEvent", Index
-    Unload ctxServer(Index)
+    If Index > 0 Then
+        On Error Resume Next
+        Unload ctxServer(Index)
+    End If
 End Sub
 
 Private Sub ctxServer_Close(Index As Integer)
