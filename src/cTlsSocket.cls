@@ -904,12 +904,17 @@ Public Function Receive( _
             ByVal BufPtr As Long, _
             ByVal BufLen As Long, _
             Optional HostAddress As String = STR_CHR1, _
-            Optional HostPort As Long) As Long
+            Optional HostPort As Long, _
+            Optional ByVal Flags As Long = 0) As Long
     Const FUNC_NAME     As String = "Receive"
     
     On Error GoTo EH
     pvSetLastError
     If m_bUseTls Then
+        If BufLen = 0 Then
+            Receive = m_oSocket.Receive(0, 0, HostAddress, HostPort, Flags)
+            GoTo QH
+        End If
         If m_lRecvPos = 0 Then
             If TlsIsClosed(m_uCtx) Then
                 GoTo QH
@@ -918,21 +923,26 @@ Public Function Receive( _
                 GoTo QH
             End If
         End If
-        If m_lRecvPos > 0 Then
+        If m_lRecvPos > 0 And BufLen > 0 Then
             If m_lRecvPos <= BufLen Then
                 Receive = m_lRecvPos
                 Call CopyMemory(ByVal BufPtr, m_baRecvBuffer(0), Receive)
-                Erase m_baRecvBuffer
-                m_lRecvPos = 0
+                If (Flags And MSG_PEEK) = 0 Then
+                    Erase m_baRecvBuffer
+                    m_lRecvPos = 0
+                End If
             Else
                 Receive = BufLen
                 Call CopyMemory(ByVal BufPtr, m_baRecvBuffer(0), Receive)
-                m_lRecvPos = m_lRecvPos - BufLen
-                Call CopyMemory(m_baRecvBuffer(0), m_baRecvBuffer(BufLen), m_lRecvPos)
+                If (Flags And MSG_PEEK) = 0 Then
+                    m_lRecvPos = m_lRecvPos - BufLen
+                    Call CopyMemory(m_baRecvBuffer(0), m_baRecvBuffer(BufLen), m_lRecvPos)
+                    ReDim Preserve m_baRecvBuffer(0 To m_lRecvPos - 1) As Byte
+                End If
             End If
         End If
     Else
-        Receive = m_oSocket.Receive(BufPtr, BufLen, HostAddress, HostPort)
+        Receive = m_oSocket.Receive(BufPtr, BufLen, HostAddress, HostPort, Flags)
     End If
 QH:
     Exit Function
