@@ -204,6 +204,7 @@ Private Const DUPLICATE_SAME_ACCESS         As Long = 2
 
 Private Declare Sub CopyMemory Lib "kernel32" Alias "RtlMoveMemory" (Destination As Any, Source As Any, ByVal Length As Long)
 Private Declare Function DuplicateHandle Lib "kernel32" (ByVal hSourceProcessHandle As Long, ByVal hSourceHandle As Long, ByVal hTargetProcessHandle As Long, lpTargetHandle As Long, ByVal dwDesiredAccess As Long, ByVal bInheritHandle As Long, ByVal dwOptions As Long) As Long
+Private Declare Function CloseHandle Lib "kernel32" (ByVal hObject As Long) As Long
 Private Declare Function GetCurrentProcess Lib "kernel32" () As Long
 
 '=========================================================================
@@ -286,6 +287,7 @@ Property Let RemoteHost(sValue As String)
     If m_sRemoteHost <> sValue Then
         m_sRemoteHost = sValue
         m_baSendBuffer = vbNullString
+        m_lSendPos = 0
         PropertyChanged
     End If
 End Property
@@ -302,6 +304,7 @@ Property Let RemotePort(ByVal lValue As Long)
     If m_lRemotePort <> lValue Then
         m_lRemotePort = lValue
         m_baSendBuffer = vbNullString
+        m_lSendPos = 0
         PropertyChanged
     End If
 End Property
@@ -320,7 +323,11 @@ End Property
 '= run-time ==============================================================
 
 Property Get SocketHandle() As Long
-    SocketHandle = pvSocket.SocketHandle
+    If pvHasSocket Then
+        SocketHandle = pvSocket.SocketHandle
+    Else
+        SocketHandle = -1
+    End If
 End Property
 
 Property Get State() As UcsStateConstants
@@ -332,19 +339,36 @@ Private Property Let pvState(ByVal eValue As UcsStateConstants)
     If eValue <> sckClosing Then
         m_baRecvBuffer = vbNullString
         m_baSendBuffer = vbNullString
+        m_lSendPos = 0
     End If
 End Property
 
 Property Get LocalHostName() As String
-    pvSocket.GetLocalHost LocalHostName, vbNullString
+    Dim oSocket         As cAsyncSocket
+    
+    If pvHasSocket Then
+        pvSocket.GetLocalHost LocalHostName, vbNullString
+    Else
+        Set oSocket = New cAsyncSocket
+        oSocket.GetLocalHost LocalHostName, vbNullString
+    End If
 End Property
 
 Property Get LocalIP() As String
-    pvSocket.GetLocalHost vbNullString, LocalIP
+    Dim oSocket         As cAsyncSocket
+    
+    If pvHasSocket Then
+        pvSocket.GetLocalHost vbNullString, LocalIP
+    Else
+        Set oSocket = New cAsyncSocket
+        oSocket.GetLocalHost vbNullString, LocalIP
+    End If
 End Property
 
 Property Get RemoteHostIP() As String
-    pvSocket.GetPeerName RemoteHostIP, 0
+    If pvHasSocket Then
+        pvSocket.GetPeerName RemoteHostIP, 0
+    End If
 End Property
 
 Property Get SockOpt(ByVal OptionName As UcsSckOptionNameEnum, Optional ByVal Level As UcsSckOptionLevelEnum = ucsSckSocket) As Long
@@ -372,7 +396,7 @@ Private Property Get pvSocket() As cTlsSocket
     Else
         If m_oSocket Is Nothing Then
             Set m_oSocket = New cTlsSocket
-            m_oSocket.Create SocketType:=(m_eProtocol And 1)
+            m_oSocket.Create SocketType:=IIf(m_eProtocol = sckUDPProtocol, ucsSckDatagram, ucsSckStream)
         End If
         Set pvSocket = m_oSocket
     End If
@@ -387,6 +411,7 @@ End Property
 
 Public Sub Accept(ByVal requestID As Long)
     Dim hDuplicate      As Long
+    Dim oErr            As VBA.ErrObject
     
     On Error GoTo EH
     Close_
@@ -396,7 +421,7 @@ Public Sub Accept(ByVal requestID As Long)
             If m_oSocket.UseTls Then
                 m_eProtocol = sckTLSProtocol
             Else
-                m_eProtocol = m_oSocket.SockOpt(ucsSsoType)
+                m_eProtocol = IIf(m_oSocket.SockOpt(ucsSsoType) = ucsSckDatagram, sckUDPProtocol, sckTCPProtocol)
             End If
         End If
     End If
@@ -408,12 +433,16 @@ Public Sub Accept(ByVal requestID As Long)
         End If
         Set m_oSocket = New cTlsSocket
         If Not m_oSocket.Attach(hDuplicate) Then
+            Set oErr = m_oSocket.LastError
+            Call CloseHandle(hDuplicate)
+            Set m_oSocket = Nothing
             On Error GoTo 0
-            pvSetError LastError:=m_oSocket.LastError, RaiseError:=True
+            pvSetError LastError:=oErr, RaiseError:=True
             GoTo QH
         End If
-        m_eProtocol = m_oSocket.SockOpt(ucsSsoType)
+        m_eProtocol = IIf(m_oSocket.SockOpt(ucsSsoType) = ucsSckDatagram, sckUDPProtocol, sckTCPProtocol)
     End If
+    pvState = sckConnected
 QH:
     Exit Sub
 EH:
@@ -422,7 +451,7 @@ End Sub
 
 Public Sub Close_()
     On Error GoTo EH
-    If State <> sckClosed Then
+    If State <> sckClosed Or Not m_oSocket Is Nothing Then
         If Not m_oSocket Is Nothing Then
             pvState = sckClosing
             m_oSocket.Close_
@@ -468,7 +497,13 @@ Public Sub Connect(Optional RemoteHost As String, Optional ByVal RemotePort As L
         pvSetError LastError:=m_oSocket.LastError, RaiseError:=True
         GoTo QH
     End If
-    pvState = sckConnected
+    If m_eState <> sckConnected Then
+        If m_eProtocol = sckUDPProtocol Then
+            pvState = sckConnected
+        ElseIf Not pvSocket.Socket.HasPendingResolve Then
+            pvState = sckConnecting
+        End If
+    End If
 QH:
     Exit Sub
 EH:
@@ -506,6 +541,7 @@ End Sub
 Public Sub PeekData(data As Variant, Optional ByVal type_ As Long, Optional ByVal maxLen As Long = -1)
     Dim baBuffer()      As Byte
     Dim lIdx            As Long
+    Dim lLen            As Long
     
     On Error GoTo EH
     If type_ = 0 Then
@@ -522,8 +558,30 @@ Public Sub PeekData(data As Variant, Optional ByVal type_ As Long, Optional ByVa
         Else
             pvSocket.SyncReceiveArray baBuffer, Timeout:=m_lTimeout
         End If
+    ElseIf maxLen = 0 Then
+        baBuffer = vbNullString
+    ElseIf UBound(m_baRecvBuffer) + 1 < maxLen Then
+        pvSocket.SyncReceiveArray baBuffer, maxLen - (UBound(m_baRecvBuffer) + 1), Timeout:=m_lTimeout
     Else
-        pvSocket.SyncReceiveArray baBuffer, maxLen, Timeout:=m_lTimeout
+        baBuffer = vbNullString
+    End If
+    If UBound(baBuffer) >= 0 Then
+        If UBound(m_baRecvBuffer) >= 0 Then
+            lIdx = UBound(m_baRecvBuffer) + 1
+            ReDim Preserve m_baRecvBuffer(0 To lIdx + UBound(baBuffer)) As Byte
+            Call CopyMemory(m_baRecvBuffer(lIdx), baBuffer(0), UBound(baBuffer) + 1)
+        Else
+            m_baRecvBuffer = baBuffer
+        End If
+    End If
+    If maxLen < 0 Or maxLen > UBound(m_baRecvBuffer) + 1 Then
+        baBuffer = m_baRecvBuffer
+    ElseIf maxLen = 0 Then
+        baBuffer = vbNullString
+    Else
+        lLen = maxLen
+        ReDim baBuffer(0 To lLen - 1) As Byte
+        Call CopyMemory(baBuffer(0), m_baRecvBuffer(0), lLen)
     End If
     Select Case type_
     Case vbString
@@ -531,13 +589,6 @@ Public Sub PeekData(data As Variant, Optional ByVal type_ As Long, Optional ByVa
     Case vbByte + vbArray
         data = baBuffer
     End Select
-    If UBound(m_baRecvBuffer) >= 0 And UBound(baBuffer) >= 0 Then
-        lIdx = UBound(m_baRecvBuffer) + 1
-        ReDim Preserve m_baRecvBuffer(0 To lIdx + UBound(baBuffer))
-        Call CopyMemory(m_baRecvBuffer(lIdx), baBuffer(0), UBound(baBuffer) + 1)
-    Else
-        m_baRecvBuffer = baBuffer
-    End If
     Exit Sub
 EH:
     pvSetError LastError:=Err, RaiseError:=True
@@ -599,34 +650,31 @@ End Sub
 Public Sub SendData(data As Variant)
     Dim baAppend()      As Byte
     Dim lPos            As Long
+    Dim lLen            As Long
     
     On Error GoTo EH
-    If UBound(m_baSendBuffer) < 0 Then
-        Select Case VarType(data)
-        Case vbString
-            m_baSendBuffer = pvSocket.ToTextArray(CStr(data), ucsScpAcp)
-        Case vbByte + vbArray
-            m_baSendBuffer = data
-        Case Else
-            ErrRaise vbObjectError, , "Unsupported data type: " & TypeName(data)
-        End Select
-    Else
-        Select Case VarType(data)
-        Case vbString
-            baAppend = pvSocket.ToTextArray(CStr(data), ucsScpAcp)
-        Case vbByte + vbArray
-            baAppend = data
-        Case Else
-            ErrRaise vbObjectError, , "Unsupported data type: " & TypeName(data)
-        End Select
-        If UBound(baAppend) >= 0 Then
+    Select Case VarType(data)
+    Case vbString
+        baAppend = pvSocket.ToTextArray(CStr(data), ucsScpAcp)
+    Case vbByte + vbArray
+        baAppend = data
+    Case Else
+        ErrRaise vbObjectError, , "Unsupported data type: " & TypeName(data)
+    End Select
+    If UBound(baAppend) >= LBound(baAppend) Then
+        lLen = UBound(baAppend) - LBound(baAppend) + 1
+        If UBound(m_baSendBuffer) < 0 Then
+            ReDim m_baSendBuffer(0 To lLen - 1) As Byte
+            Call CopyMemory(m_baSendBuffer(0), baAppend(LBound(baAppend)), lLen)
+            m_lSendPos = 0
+        Else
             lPos = UBound(m_baSendBuffer) + 1
-            ReDim Preserve m_baSendBuffer(0 To lPos + UBound(baAppend)) As Byte
-            Call CopyMemory(m_baSendBuffer(lPos), baAppend(0), UBound(baAppend) + 1)
+            ReDim Preserve m_baSendBuffer(0 To lPos + lLen - 1) As Byte
+            Call CopyMemory(m_baSendBuffer(lPos), baAppend(LBound(baAppend)), lLen)
         End If
     End If
     If UBound(m_baSendBuffer) >= 0 Then
-        m_oSocket.PostEvent ucsSfdWrite
+        pvSocket.PostEvent ucsSfdWrite
     End If
     Exit Sub
 EH:
@@ -712,11 +760,13 @@ Private Sub m_oSocket_OnReceive()
     Dim baBuffer()      As Byte
     
     On Error GoTo EH
-    If m_eState = 0 Then
+    If m_eState = sckClosed Then
         m_oSocket_OnConnect
     End If
-    RaiseEvent DataArrival(pvSocket.AvailableBytes)
-    PeekData baBuffer
+    RaiseEvent DataArrival(pvSocket.AvailableBytes + UBound(m_baRecvBuffer) + 1)
+    If Not m_oSocket Is Nothing And m_eState <> sckClosed Then
+        PeekData baBuffer
+    End If
     Exit Sub
 EH:
     PrintError FUNC_NAME
@@ -727,7 +777,7 @@ Private Sub m_oSocket_OnSend()
     Dim lSent           As Long
     
     On Error GoTo EH
-    If m_eState = 0 Then
+    If m_eState = sckClosed Then
         m_oSocket_OnConnect
     End If
     Do While m_lSendPos <= UBound(m_baSendBuffer)
@@ -737,6 +787,8 @@ Private Sub m_oSocket_OnSend()
                 pvSetError LastError:=m_oSocket.LastError
                 GoTo QH
             End If
+            Exit Do
+        ElseIf lSent = 0 Then
             Exit Do
         Else
             m_lSendPos = m_lSendPos + lSent
@@ -758,7 +810,13 @@ Private Sub m_oSocket_OnError(ByVal ErrorCode As Long, ByVal EventMask As UcsAsy
     Const FUNC_NAME     As String = "m_oSocket_OnError"
     
     On Error GoTo EH
-    If m_oSocket.LastError <> 0 Then
+    If Not m_oSocket Is Nothing Then
+        If m_oSocket.LastError.Number <> 0 Then
+            pvSetError LastError:=m_oSocket.LastError
+        ElseIf ErrorCode <> 0 Then
+            pvSetError LastDllError:=ErrorCode
+        End If
+    ElseIf ErrorCode <> 0 Then
         pvSetError LastDllError:=ErrorCode
     End If
     Exit Sub
@@ -831,4 +889,9 @@ End Sub
 Private Sub UserControl_Initialize()
     m_baRecvBuffer = vbNullString
     m_baSendBuffer = vbNullString
+    m_lSendPos = 0
+End Sub
+
+Private Sub UserControl_Terminate()
+    Close_
 End Sub
