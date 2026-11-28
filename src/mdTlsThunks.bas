@@ -1755,6 +1755,7 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
     Dim lIdx            As Long
     Dim lBad            As Long
     Dim lPos            As Long
+    Static baDummy(0 To 255) As Byte
 
     On Error GoTo EH
     With uCtx
@@ -1866,6 +1867,13 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
                         pvBufferWriteBlob uAad, VarPtr(uInput.Data(uInput.Pos)), lEnd - uInput.Pos
                     End If
                     pvTlsGetHmac baHmac, .MacAlgo, .RemoteMacKey, uAad.Data, 0, uAad.Size
+                    If Not .RemoteEncryptThenMac Then
+                        '--- Lucky 13 mitigation: equalize hash compression block count across all padding lengths
+                        lPos = IIf(.MacAlgo = ucsTlsAlgoDigestSha384, LNG_SHA384_BLOCKSZ, LNG_SHA1_BLOCKSZ)
+                        lIdx = IIf(.MacAlgo = ucsTlsAlgoDigestSha384, 17, 9)
+                        lPos = ((uAad.Size + lPadding + lIdx + lPos - 1) \ lPos - (uAad.Size + lIdx + lPos - 1) \ lPos) * lPos
+                        pvTlsGetHash baRemoteIV, .MacAlgo, baDummy, 0, lPos
+                    End If
                     pvArrayAllocate baRemoteIV, .MacSize, FUNC_NAME & ".baRemoteIV"
                     Call CopyMemory(baRemoteIV(0), ByVal VarPtr(uInput.Data(lEnd)), .MacSize)
                     If Not pvArrayEqual(baHmac, baRemoteIV) Then
@@ -3817,9 +3825,13 @@ End Sub
 Private Sub pvTlsSetupExchRsaPreMasterSecret(uCtx As UcsTlsContext, baEnc() As Byte)
     Const FUNC_NAME     As String = "pvTlsSetupExchRsaPreMasterSecret"
     Dim uKeyInfo        As UcsKeyInfo
+    Dim baRandom()      As Byte
+    Dim baPms()         As Byte
     Dim baDec()         As Byte
     Dim lSize           As Long
-    Dim lVersion        As Long
+    Dim lMask           As Long
+    Dim lIdx            As Long
+    Dim bValid          As Boolean
     Dim hResult         As Long
     Dim sErrDesc        As String
     
@@ -3829,48 +3841,36 @@ Private Sub pvTlsSetupExchRsaPreMasterSecret(uCtx As UcsTlsContext, baEnc() As B
             sErrDesc = ERR_UNSUPPORTED_PRIVATE_KEY
             GoTo QH
         End If
-        If uKeyInfo.hNKey <> 0 Then
-            hResult = NCryptDecrypt(uKeyInfo.hNKey, baEnc(0), UBound(baEnc) + 1, 0, ByVal 0, 0, lSize, NCRYPT_PAD_PKCS1_FLAG)
-            If hResult < 0 Or lSize = 0 Then
-                GoTo UseRandom
-            End If
-            pvArrayAllocate baDec, lSize, FUNC_NAME & ".baDec"
-            hResult = NCryptDecrypt(uKeyInfo.hNKey, baEnc(0), UBound(baEnc) + 1, 0, baDec(0), lSize, lSize, NCRYPT_PAD_PKCS1_FLAG)
-            If hResult < 0 Then
-                GoTo UseRandom
-            End If
-            pvArrayReallocate baDec, lSize, FUNC_NAME & ".baDec"
-            .LocalExchPrivate = baDec
-        ElseIf uKeyInfo.hProv <> 0 And uKeyInfo.hKey <> 0 Then
-            baDec = baEnc
-            pvArrayReverse baDec
-            lSize = UBound(baDec) + 1
-            If CryptDecrypt(uKeyInfo.hKey, 0, 1, 0, baDec(0), lSize) = 0 Then
-                GoTo UseRandom
-            End If
-            pvArrayReallocate baDec, lSize, FUNC_NAME & ".baDec"
-            .LocalExchPrivate = baDec
-        Else
-            If Not pvCryptoRsaCrtModExp(baEnc, uKeyInfo.PrivExp, uKeyInfo.Modulus, uKeyInfo.Prime1, uKeyInfo.Prime2, uKeyInfo.Coefficient, baDec) Then
-                GoTo UseRandom
-            End If
-            If Not pvCryptoEmePkcs1Decode(.LocalExchPrivate, baDec) Then
-                GoTo UseRandom
+        '--- RFC 5246 section 7.4.7.1: always generate random fallback PMS unconditionally
+        pvTlsGetRandom baRandom, TLS_LEGACY_SECRET_SIZE
+        pvArrayAllocate baPms, TLS_LEGACY_SECRET_SIZE, FUNC_NAME & ".baPms"
+        If pvArraySize(baEnc) > 0 Then
+            If uKeyInfo.hNKey <> 0 Then
+                lSize = pvArraySize(baEnc)
+                pvArrayAllocate baDec, Clamp(lSize, TLS_LEGACY_SECRET_SIZE), FUNC_NAME & ".baDec"
+                hResult = NCryptDecrypt(uKeyInfo.hNKey, baEnc(0), UBound(baEnc) + 1, 0, baDec(0), lSize, lSize, NCRYPT_PAD_PKCS1_FLAG)
+                bValid = (hResult >= 0 And lSize = TLS_LEGACY_SECRET_SIZE)
+                Call CopyMemory(baPms(0), baDec(0), TLS_LEGACY_SECRET_SIZE)
+            ElseIf uKeyInfo.hProv <> 0 And uKeyInfo.hKey <> 0 Then
+                baDec = baEnc
+                pvArrayReverse baDec
+                lSize = UBound(baDec) + 1
+                bValid = (CryptDecrypt(uKeyInfo.hKey, 0, 1, 0, baDec(0), lSize) <> 0 And lSize = TLS_LEGACY_SECRET_SIZE)
+                If UBound(baDec) + 1 >= TLS_LEGACY_SECRET_SIZE Then
+                    Call CopyMemory(baPms(0), baDec(0), TLS_LEGACY_SECRET_SIZE)
+                End If
+            Else
+                If pvCryptoRsaCrtModExp(baEnc, uKeyInfo.PrivExp, uKeyInfo.Modulus, uKeyInfo.Prime1, uKeyInfo.Prime2, uKeyInfo.Coefficient, baDec) Then
+                    bValid = pvCryptoEmePkcs1Decode(baPms, baDec, ExpectedSize:=TLS_LEGACY_SECRET_SIZE)
+                End If
             End If
         End If
-        If pvArraySize(.LocalExchPrivate) <> TLS_LEGACY_SECRET_SIZE Then
-            GoTo UseRandom
-        End If
-        If pvArraySize(.LocalExchPrivate) >= 2 Then
-            Call CopyMemory(lVersion, .LocalExchPrivate(0), 2)
-        End If
-        If lVersion <> .RemoteProtocolVersion Then
-UseRandom:
-            #If ImplUseDebugLog Then
-                DebugLog MODULE_NAME, FUNC_NAME, "Will use random LocalExchPrivate"
-            #End If
-            pvTlsGetRandom .LocalExchPrivate, TLS_LEGACY_SECRET_SIZE
-        End If
+        '--- constant-time version check and selection between decrypted PMS and random fallback
+        lMask = (CLng(bValid) And CLng((CLng(baPms(0)) * &H100& + baPms(1)) = .RemoteProtocolVersion)) And &HFF&
+        pvArrayAllocate .LocalExchPrivate, TLS_LEGACY_SECRET_SIZE, FUNC_NAME & ".LocalExchPrivate"
+        For lIdx = 0 To TLS_LEGACY_SECRET_SIZE - 1
+            .LocalExchPrivate(lIdx) = (baPms(lIdx) And lMask) Or (baRandom(lIdx) And (&HFF& Xor lMask))
+        Next
     End With
 QH:
     If uKeyInfo.hKey <> 0 Then
@@ -4459,6 +4459,10 @@ Private Sub pvTlsGetHash(baRetVal() As Byte, ByVal eHash As UcsTlsCryptoAlgorith
     Const FUNC_NAME     As String = "pvTlsGetHash"
 
     Select Case eHash
+    Case ucsTlsAlgoDigestSha1
+        If Not pvCryptoHashSha1(baRetVal, baInput, Pos, Size) Then
+            ErrRaise vbObjectError, FUNC_NAME, Replace(ERR_CALL_FAILED, "%1", "CryptoHashSha1")
+        End If
     Case ucsTlsAlgoDigestSha256
         If Not pvCryptoHashSha256(baRetVal, baInput, Pos, Size) Then
             ErrRaise vbObjectError, FUNC_NAME, Replace(ERR_CALL_FAILED, "%1", "CryptoHashSha256")
@@ -5636,26 +5640,49 @@ Private Function pvCryptoEmePkcs1Encode(baRetVal() As Byte, baMessage() As Byte,
 QH:
 End Function
 
-Private Function pvCryptoEmePkcs1Decode(baRetVal() As Byte, baMessage() As Byte) As Boolean
+Private Function pvCryptoEmePkcs1Decode(baRetVal() As Byte, baMessage() As Byte, Optional ByVal ExpectedSize As Long = -1) As Boolean
     Const FUNC_NAME     As String = "CryptoEmePkcs1Decode"
+    Dim lMsgSize        As Long
     Dim lIdx            As Long
+    Dim lSepIdx         As Long
+    Dim lBad            As Long
+    Dim lFound          As Long
+    Dim lIsZero         As Long
     
-    If baMessage(0) <> 0 Or baMessage(1) <> 2 Then
-        GoTo QH
-    End If
-    For lIdx = 2 To UBound(baMessage)
-        If baMessage(lIdx) = 0 Then
-            lIdx = lIdx + 1
-            Exit For
+    '--- RFC 8017 section 7.2.2: EM = 0x00 || 0x02 || PS (>= 8 non-zero bytes) || 0x00 || M
+    lMsgSize = pvArraySize(baMessage)
+    If ExpectedSize > 0 Then
+        If lMsgSize < ExpectedSize + 11 Then
+            GoTo QH
         End If
-    Next
-    If lIdx > UBound(baMessage) Then
-        GoTo QH
+        lSepIdx = lMsgSize - ExpectedSize - 1
+        lBad = baMessage(0) Or (baMessage(1) Xor 2) Or baMessage(lSepIdx)
+        For lIdx = 2 To lSepIdx - 1
+            lBad = lBad Or ((CLng(baMessage(lIdx)) - 1) And &H100&)
+        Next
+        pvArrayAllocate baRetVal, ExpectedSize, FUNC_NAME & ".baRetVal"
+        Call CopyMemory(baRetVal(0), baMessage(lSepIdx + 1), ExpectedSize)
+        pvCryptoEmePkcs1Decode = (lBad = 0)
+    Else
+        If lMsgSize < 11 Then
+            GoTo QH
+        End If
+        lBad = baMessage(0) Or (baMessage(1) Xor 2)
+        lFound = 0
+        lSepIdx = 0
+        For lIdx = 2 To lMsgSize - 1
+            '--- lIsZero is -1 when baMessage(lIdx) = 0, else 0
+            lIsZero = -(((CLng(baMessage(lIdx)) - 1) And &H100&) \ &H100&)
+            lSepIdx = lSepIdx Or (lIdx And (lIsZero And Not lFound))
+            lFound = lFound Or lIsZero
+        Next
+        If lBad <> 0 Or lFound = 0 Or lSepIdx < 10 Or lSepIdx >= lMsgSize - 1 Then
+            GoTo QH
+        End If
+        pvArrayAllocate baRetVal, lMsgSize - lSepIdx - 1, FUNC_NAME & ".baRetVal"
+        Call CopyMemory(baRetVal(0), baMessage(lSepIdx + 1), UBound(baRetVal) + 1)
+        pvCryptoEmePkcs1Decode = True
     End If
-    pvArrayAllocate baRetVal, UBound(baMessage) + 1 - lIdx, FUNC_NAME & ".baRetVal"
-    Call CopyMemory(baRetVal(0), baMessage(lIdx), UBound(baRetVal) + 1)
-    '--- success
-    pvCryptoEmePkcs1Decode = True
 QH:
 End Function
 
@@ -6514,7 +6541,7 @@ Private Function pvCryptoHashSha1(baRetVal() As Byte, baInput() As Byte, Optiona
     Else
         Debug.Assert pvArraySize(baInput) >= Pos + Size
     End If
-    If Size > 0 Then
+    If Size > 0 Or Pos < pvArraySize(baInput) Then
         lPtr = VarPtr(baInput(Pos))
     End If
     pvArrayAllocate baRetVal, LNG_SHA1_HASHSZ, FUNC_NAME & ".baRetVal"
