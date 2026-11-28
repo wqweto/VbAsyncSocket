@@ -3679,12 +3679,11 @@ Private Function pvTlsCheckRemoteKey(ByVal lExchGroup As Long, baPublic() As Byt
         If pvArraySize(baPublic) <> LNG_X25519_KEYSZ Then
             GoTo QH
         End If
-        '--- check empty key share
-        If pvArrayAccumulateOr(baPublic) = 0 Then
+        '--- RFC 7748: bit 255 is masked off by X25519 decoding; reject 0 and 1 after masking
+        If (pvArrayAccumulateOr(baPublic, Size:=LNG_X25519_KEYSZ - 1) Or (baPublic(LNG_X25519_KEYSZ - 1) And &H7F)) = 0 Then
             GoTo QH
         End If
-        '--- check key share of "1"
-        If pvArrayAccumulateOr(baPublic, Pos:=1) = 0 And baPublic(0) = 1 Then
+        If (pvArrayAccumulateOr(baPublic, Pos:=1, Size:=LNG_X25519_KEYSZ - 1) Or (baPublic(LNG_X25519_KEYSZ - 1) And &H7F)) = 0 And baPublic(0) = 1 Then
             GoTo QH
         End If
     Case TLS_GROUP_SECP256R1
@@ -6299,10 +6298,15 @@ End Function
 Private Function pvCryptoEcdhCurve25519SharedSecret(baRetVal() As Byte, baPrivate() As Byte, baPublic() As Byte) As Boolean
     Const FUNC_NAME     As String = "CryptoEcdhCurve25519SharedSecret"
     
-    If UBound(baPrivate) = LNG_X25519_KEYSZ - 1 And UBound(baPublic) = LNG_X25519_KEYSZ - 1 Then
+    If pvArraySize(baPrivate) = LNG_X25519_KEYSZ And pvArraySize(baPublic) = LNG_X25519_KEYSZ Then
         pvArrayAllocate baRetVal, LNG_X25519_KEYSZ, FUNC_NAME & ".baRetVal"
         Debug.Assert pvPatchTrampoline(AddressOf pvCallCurve25519Multiply)
         pvCallCurve25519Multiply m_uData.Pfn(ucsPfnCurve25519ScalarMultiply), baRetVal(0), baPrivate(0), baPublic(0)
+        '--- RFC 7748 section 6.1 / RFC 8446 section 7.4.2: reject all-zero shared secret
+        If pvArrayAccumulateOr(baRetVal) = 0 Then
+            Erase baRetVal
+            Exit Function
+        End If
         '--- success
         pvCryptoEcdhCurve25519SharedSecret = True
     End If
