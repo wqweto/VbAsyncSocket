@@ -123,9 +123,18 @@ Private Const CERT_TRUST_IS_NOT_TIME_VALID              As Long = &H1
 Private Const CERT_TRUST_IS_NOT_TIME_NESTED             As Long = &H2
 Private Const CERT_TRUST_IS_REVOKED                     As Long = &H4
 Private Const CERT_TRUST_IS_NOT_SIGNATURE_VALID         As Long = &H8
+Private Const CERT_TRUST_IS_NOT_VALID_FOR_USAGE         As Long = &H10
 Private Const CERT_TRUST_IS_UNTRUSTED_ROOT              As Long = &H20
 Private Const CERT_TRUST_REVOCATION_STATUS_UNKNOWN      As Long = &H40
 Private Const CERT_TRUST_IS_PARTIAL_CHAIN               As Long = &H10000
+Private Const USAGE_MATCH_TYPE_AND                      As Long = 0
+'--- for CertVerifyCertificateChainPolicy
+Private Const CERT_CHAIN_POLICY_SSL                     As Long = 4
+Private Const AUTHTYPE_SERVER                           As Long = 2
+Private Const SECURITY_FLAG_IGNORE_REVOCATION           As Long = &H80
+Private Const SECURITY_FLAG_IGNORE_UNKNOWN_CA           As Long = &H100
+'--- for WSAStringToAddressW
+Private Const AF_INET6                                  As Long = 23
 '--- for CertFindCertificateInStore
 Private Const CERT_FIND_ANY                             As Long = 0
 Private Const CERT_FIND_HASH                            As Long = &H10000
@@ -134,6 +143,7 @@ Private Const CERT_FIND_ISSUER_ATTR                     As Long = &H30004
 Private Const CERT_FIND_SUBJECT_STR                     As Long = &H80007
 '--- for CERT_ALT_NAME_ENTRY
 Private Const CERT_ALT_NAME_DNS_NAME                    As Long = 3
+Private Const CERT_ALT_NAME_IP_ADDRESS                  As Long = 8
 '--- for CertCreateCertificateChainEngine
 Private Const CERT_CHAIN_CACHE_END_CERT                 As Long = 1
 '--- for CertSetCertificateContextProperty
@@ -149,6 +159,7 @@ Private Const szOID_ECC_CURVE_P256                      As String = "1.2.840.100
 Private Const szOID_ECC_CURVE_P384                      As String = "1.3.132.0.34"
 Private Const szOID_ECC_CURVE_P521                      As String = "1.3.132.0.35"
 Private Const szOID_SUBJECT_ALT_NAME2                   As String = "2.5.29.17"
+Private Const szOID_PKIX_KP_SERVER_AUTH                 As String = "1.3.6.1.5.5.7.3.1"
 '--- BLOBs magic
 Private Const BCRYPT_RSAPRIVATE_MAGIC                   As Long = &H32415352
 Private Const BCRYPT_ECDH_PRIVATE_P256_MAGIC            As Long = &H324B4345
@@ -194,6 +205,8 @@ Private Declare Function CertCreateCertificateChainEngine Lib "crypt32" (pConfig
 Private Declare Function CertFreeCertificateChainEngine Lib "crypt32" (ByVal hChainEngine As Long) As Long
 Private Declare Function CertGetCertificateChain Lib "crypt32" (ByVal hChainEngine As Long, ByVal pCertContext As Long, ByVal pTime As Long, ByVal hAdditionalStore As Long, pChainPara As Any, ByVal dwFlags As Long, ByVal pvReserved As Long, ppChainContext As Long) As Long
 Private Declare Function CertFreeCertificateChain Lib "crypt32" (ByVal pChainContext As Long) As Long
+Private Declare Function CertVerifyCertificateChainPolicy Lib "crypt32" (ByVal pszPolicyOID As Long, ByVal pChainContext As Long, pPolicyPara As Any, pPolicyStatus As Any) As Long
+Private Declare Function WSAStringToAddressW Lib "ws2_32" (ByVal AddressString As Long, ByVal AddressFamily As Long, ByVal lpProtocolInfo As Long, lpAddress As Any, lpAddressLength As Long) As Long
 Private Declare Function CertFindExtension Lib "crypt32" (ByVal pszObjId As String, ByVal cExtensions As Long, ByVal rgExtensions As Long) As Long
 Private Declare Function CertFindCertificateInStore Lib "crypt32" (ByVal hCertStore As Long, ByVal dwCertEncodingType As Long, ByVal dwFindFlags As Long, ByVal dwFindType As Long, pvFindPara As Any, ByVal pPrevCertContext As Long) As Long
 Private Declare Function CertSetCertificateContextProperty Lib "crypt32" (ByVal pCertContext As Long, ByVal dwPropId As Long, ByVal dwFlags As Long, pvData As Any) As Long
@@ -334,6 +347,27 @@ Private Type CERT_CHAIN_PARA
     RequestedUsage      As CERT_USAGE_MATCH
 End Type
 
+Private Type SSL_EXTRA_CERT_CHAIN_POLICY_PARA
+    cbSize              As Long
+    dwAuthType          As Long
+    fdwChecks           As Long
+    pwszServerName      As Long
+End Type
+
+Private Type CERT_CHAIN_POLICY_PARA
+    cbSize              As Long
+    dwFlags             As Long
+    pvExtraPolicyPara   As Long
+End Type
+
+Private Type CERT_CHAIN_POLICY_STATUS
+    cbSize              As Long
+    dwError             As Long
+    lChainIndex         As Long
+    lElementIndex       As Long
+    pvExtraPolicyStatus As Long
+End Type
+
 Private Type CERT_EXTENSION
     pszObjId            As Long
     fCritical           As Long
@@ -420,6 +454,7 @@ Private Const ERR_NO_MATCHING_ALT_NAME                  As String = "No certific
 Private Const ERR_NO_CERTIFICATE                        As String = "No certificate is available"
 Private Const ERR_TRUST_IS_REVOKED                      As String = "Trust for this certificate or one of the certificates in the certificate chain has been revoked"
 Private Const ERR_TRUST_IS_NOT_SIGNATURE_VALID          As String = "The certificate or one of the certificates in the certificate chain does not have a valid signature"
+Private Const ERR_TRUST_IS_NOT_VALID_FOR_USAGE          As String = "The certificate is not valid for the requested usage"
 Private Const ERR_TRUST_IS_PARTIAL_CHAIN                As String = "The certificate chain is not complete"
 Private Const ERR_TRUST_IS_UNTRUSTED_ROOT               As String = "The certificate or certificate chain is based on an untrusted root"
 Private Const ERR_TRUST_IS_NOT_TIME_VALID               As String = "The certificate has expired"
@@ -2790,7 +2825,8 @@ Private Function pvPkiCertValidate(ByVal sHostName As String, cCerts As Collecti
     Dim pCertContext    As Long
     Dim pLeafContext    As Long
     Dim vElem           As Variant
-    Dim sDnsName        As String
+    Dim baHostIp()      As Byte
+    Dim baCertIp()      As Byte
     Dim bMatched        As Boolean
     Dim uProp           As CRYPT_DATA_BLOB
     Dim hResult         As Long
@@ -2837,20 +2873,26 @@ Private Function pvPkiCertValidate(ByVal sHostName As String, cCerts As Collecti
     If pLeafContext = 0 Then
         GoTo QH
     End If
-    For Each vElem In pvPkiCertGetSubjectAltName2(pLeafContext, CERT_ALT_NAME_DNS_NAME)
-        sDnsName = LCase$(vElem)
-        If Left$(sDnsName, 1) = "*" Then
-            If sHostName Like sDnsName And Not sHostName Like "*." & sDnsName Then
+    If pvPkiParseIpAddress(sHostName, baHostIp) Then
+        For Each vElem In pvPkiCertGetSubjectAltName2(pLeafContext, CERT_ALT_NAME_IP_ADDRESS)
+            If IsArray(vElem) Then
+                baCertIp = vElem
+                If pvArraySize(baCertIp) = pvArraySize(baHostIp) Then
+                    If InStrB(baHostIp, baCertIp) = 1 Then
+                        bMatched = True
+                        Exit For
+                    End If
+                End If
+            End If
+        Next
+    Else
+        For Each vElem In pvPkiCertGetSubjectAltName2(pLeafContext, CERT_ALT_NAME_DNS_NAME)
+            If pvPkiMatchHostName(sHostName, LCase$(vElem)) Then
                 bMatched = True
                 Exit For
             End If
-        Else
-            If sHostName = sDnsName Or "www." & sHostName = sDnsName Then
-                bMatched = True
-                Exit For
-            End If
-        End If
-    Next
+        Next
+    End If
     If Not bMatched Then
         GoTo QH
     End If
@@ -2884,7 +2926,70 @@ EH:
     Resume QH
 End Function
 
+Private Function pvPkiMatchHostName(ByVal sHostName As String, ByVal sDnsName As String) As Boolean
+    Dim lDot            As Long
+    Dim sSuffix         As String
+    
+    If LenB(sHostName) = 0 Or LenB(sDnsName) = 0 Then
+        Exit Function
+    End If
+    If InStr(sDnsName, "*") = 0 Then
+        pvPkiMatchHostName = (sHostName = sDnsName)
+    ElseIf Left$(sDnsName, 2) = "*." Then
+        sSuffix = Mid$(sDnsName, 2)
+        '--- RFC 6125: single leftmost wildcard label only, at least two labels after wildcard (e.g. *.example.com)
+        If InStr(2, sSuffix, "*") = 0 And InStr(2, sSuffix, ".") > 0 Then
+            lDot = InStr(sHostName, ".")
+            If lDot > 1 Then
+                pvPkiMatchHostName = (Mid$(sHostName, lDot) = sSuffix)
+            End If
+        End If
+    End If
+End Function
+
+Private Function pvPkiParseIpAddress(ByVal sHostName As String, baRetVal() As Byte) As Boolean
+    Dim vParts          As Variant
+    Dim lIdx            As Long
+    Dim lVal            As Long
+    Dim baSockAddr(0 To 27) As Byte
+    Dim lLen            As Long
+    
+    If LenB(sHostName) = 0 Then
+        Exit Function
+    End If
+    If Left$(sHostName, 1) = "[" And Right$(sHostName, 1) = "]" Then
+        sHostName = Mid$(sHostName, 2, Len(sHostName) - 2)
+    End If
+    If InStr(sHostName, ":") > 0 Then
+        lLen = UBound(baSockAddr) + 1
+        If WSAStringToAddressW(StrPtr(sHostName), AF_INET6, 0, baSockAddr(0), lLen) = 0 Then
+            If baSockAddr(2) = 0 And baSockAddr(3) = 0 Then
+                ReDim baRetVal(0 To 15) As Byte
+                Call CopyMemory(baRetVal(0), baSockAddr(8), 16)
+                pvPkiParseIpAddress = True
+            End If
+        End If
+    Else
+        vParts = Split(sHostName, ".")
+        If UBound(vParts) = 3 Then
+            ReDim baRetVal(0 To 3) As Byte
+            For lIdx = 0 To 3
+                If Len(vParts(lIdx)) = 0 Or Len(vParts(lIdx)) > 3 Or vParts(lIdx) Like "*[!0-9]*" Then
+                    Exit Function
+                End If
+                lVal = CLng(vParts(lIdx))
+                If lVal < 0 Or lVal > 255 Then
+                    Exit Function
+                End If
+                baRetVal(lIdx) = lVal
+            Next
+            pvPkiParseIpAddress = True
+        End If
+    End If
+End Function
+
 Private Function pvPkiCertGetSubjectAltName2(ByVal pCertContext As Long, ByVal lNameForm As Long) As Variant
+    Const FUNC_NAME     As String = "pvPkiCertGetSubjectAltName2"
     Dim lIdx            As Long
     Dim lPtr            As Long
     Dim uInfo           As CERT_INFO
@@ -2892,6 +2997,7 @@ Private Function pvPkiCertGetSubjectAltName2(ByVal pCertContext As Long, ByVal l
     Dim lAltInfoPtr     As Long
     Dim uAltInfo        As CERT_ALT_NAME_INFO
     Dim uEntry          As CERT_ALT_NAME_ENTRY
+    Dim baIp()          As Byte
     Dim vRetVal         As Variant
 
     vRetVal = Array()
@@ -2913,7 +3019,15 @@ Private Function pvPkiCertGetSubjectAltName2(ByVal pCertContext As Long, ByVal l
         Call CopyMemory(uEntry, ByVal lPtr, LenB(uEntry))
         If uEntry.dwAltNameChoice = lNameForm Then
             ReDim Preserve vRetVal(0 To UBound(vRetVal) + 1) As Variant
-            vRetVal(UBound(vRetVal)) = pvToStringW(uEntry.pwszDNSName)
+            If lNameForm = CERT_ALT_NAME_IP_ADDRESS Then
+                If uEntry.pwszDNSName > 0 And uEntry.Padding <> 0 Then
+                    pvArrayAllocate baIp, uEntry.pwszDNSName, FUNC_NAME & ".baIp"
+                    Call CopyMemory(baIp(0), ByVal uEntry.Padding, uEntry.pwszDNSName)
+                    vRetVal(UBound(vRetVal)) = baIp
+                End If
+            Else
+                vRetVal(UBound(vRetVal)) = pvToStringW(uEntry.pwszDNSName)
+            End If
         End If
     Next
     lAltInfoPtr = LocalFree(lAltInfoPtr)
@@ -2932,6 +3046,12 @@ Private Function pvPkiCertBuildChain(ByVal pCertContext As Long, ByVal hCertStor
     Dim dwErrorStatus   As Long
     Dim dwFlags         As Long
     Dim uChainParams    As CERT_CHAIN_PARA
+    Dim sUsageOid       As String
+    Dim lUsagePtr       As Long
+    Dim uSslPara        As SSL_EXTRA_CERT_CHAIN_POLICY_PARA
+    Dim uPolicyPara     As CERT_CHAIN_POLICY_PARA
+    Dim uPolicyStatus   As CERT_CHAIN_POLICY_STATUS
+    Dim bCustomRoot     As Boolean
     Dim uChain          As CERT_CHAIN_CONTEXT
     Dim uChainSmall     As CERT_CHAIN_CONTEXT
     Dim uChainElem      As CERT_CHAIN_ELEMENT
@@ -2962,8 +3082,15 @@ Private Function pvPkiCertBuildChain(ByVal pCertContext As Long, ByVal hCertStor
         GoTo QH
     End If
     '--- for the matched server certificate try to build a chain of certificates from the ones in the in-memory certificate store
-    '---    and check this chain for revocation, expiry or missing link to a trust anchor
-    uChainParams.cbSize = LenB(uChainParams)
+    '---    and check this chain for serverAuth EKU, revocation, expiry or missing link to a trust anchor
+    sUsageOid = StrConv(szOID_PKIX_KP_SERVER_AUTH, vbFromUnicode)
+    lUsagePtr = StrPtr(sUsageOid)
+    With uChainParams
+        .cbSize = LenB(uChainParams)
+        .RequestedUsage.dwType = USAGE_MATCH_TYPE_AND
+        .RequestedUsage.Usage.cUsageIdentifier = 1
+        .RequestedUsage.Usage.rgpszUsageIdentifier = VarPtr(lUsagePtr)
+    End With
     dwFlags = IIf((m_eLocalFeatures And ucsTlsIgnoreServerCertificateRevocation) <> 0, 0, CERT_CHAIN_REVOCATION_CHECK_CHAIN Or CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT)
     If CertGetCertificateChain(hChainEngine, pCertContext, 0, 0, uChainParams, dwFlags, 0, pChainContext) = 0 Then
         hResult = Err.LastDllError
@@ -2978,6 +3105,7 @@ Private Function pvPkiCertBuildChain(ByVal pCertContext As Long, ByVal hCertStor
         Debug.Assert lPtr <> 0
         Call CopyMemory(uChainSmall, ByVal lPtr, LenB(uChainSmall))
         dwErrorStatus = uChainSmall.TrustStatus.dwErrorStatus And Not CERT_TRUST_IS_NOT_TIME_NESTED
+        bCustomRoot = False
         If hRootStore <> 0 And uChainSmall.cElems > 0 Then
             '--- check if the last certificate in the chain is from our custom hRootStore and remove untrusted flags from status
             Call CopyMemory(lPtr, ByVal UnsignedAdd(uChainSmall.rgElem, (uChainSmall.cElems - 1) * LenB(lPtr)), LenB(lPtr))
@@ -2986,6 +3114,7 @@ Private Function pvPkiCertBuildChain(ByVal pCertContext As Long, ByVal hCertStor
             If pExistContext <> 0 Then
                 Call CertFreeCertificateContext(pExistContext)
                 pExistContext = 0
+                bCustomRoot = True
                 lElemStatus = 0
                 For lElemIdx = 0 To uChainSmall.cElems - 2
                     Call CopyMemory(lPtr, ByVal UnsignedAdd(uChainSmall.rgElem, lElemIdx * LenB(lPtr)), LenB(lPtr))
@@ -2999,15 +3128,33 @@ Private Function pvPkiCertBuildChain(ByVal pCertContext As Long, ByVal hCertStor
             End If
         End If
         If dwErrorStatus = 0 Then
-            '--- success
-            pvPkiCertBuildChain = True
-            Exit For
+            With uSslPara
+                .cbSize = LenB(uSslPara)
+                .dwAuthType = AUTHTYPE_SERVER
+                .fdwChecks = IIf(bCustomRoot, SECURITY_FLAG_IGNORE_UNKNOWN_CA, 0) _
+                    Or IIf((m_eLocalFeatures And ucsTlsIgnoreServerCertificateRevocation) <> 0, SECURITY_FLAG_IGNORE_REVOCATION, 0)
+            End With
+            With uPolicyPara
+                .cbSize = LenB(uPolicyPara)
+                .pvExtraPolicyPara = VarPtr(uSslPara)
+            End With
+            uPolicyStatus.cbSize = LenB(uPolicyStatus)
+            uPolicyStatus.dwError = 0
+            If CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, pChainContext, uPolicyPara, uPolicyStatus) <> 0 And uPolicyStatus.dwError = 0 Then
+                '--- success
+                pvPkiCertBuildChain = True
+                Exit For
+            Else
+                sError = ERR_TRUST_IS_NOT_VALID_FOR_USAGE
+            End If
         ElseIf (dwErrorStatus And CERT_TRUST_IS_NOT_TIME_VALID) <> 0 Then
             sError = ERR_TRUST_IS_NOT_TIME_VALID
         ElseIf (dwErrorStatus And CERT_TRUST_IS_REVOKED) <> 0 Then
             sError = ERR_TRUST_IS_REVOKED
         ElseIf (dwErrorStatus And CERT_TRUST_IS_NOT_SIGNATURE_VALID) <> 0 Then
             sError = ERR_TRUST_IS_NOT_SIGNATURE_VALID
+        ElseIf (dwErrorStatus And CERT_TRUST_IS_NOT_VALID_FOR_USAGE) <> 0 Then
+            sError = ERR_TRUST_IS_NOT_VALID_FOR_USAGE
         ElseIf (dwErrorStatus And CERT_TRUST_IS_UNTRUSTED_ROOT) <> 0 Then
             sError = ERR_TRUST_IS_UNTRUSTED_ROOT
         ElseIf (dwErrorStatus And CERT_TRUST_REVOCATION_STATUS_UNKNOWN) <> 0 Then
