@@ -713,6 +713,7 @@ Public Function InitServerTls( _
         GoTo QH
     End If
 StartTls:
+    pvTerminateContext
     m_uCtx = uEmpty
     m_bUseTls = True
     m_bIsServer = True
@@ -795,6 +796,7 @@ Public Function Connect( _
     
     On Error GoTo EH
     pvSetLastError
+    pvTerminateContext
     If UseTls Then
         m_uCtx = uEmpty
     End If
@@ -832,6 +834,7 @@ Public Function StartTls( _
     If TlsIsStarted(m_uCtx) Then
         GoTo QH
     End If
+    pvTerminateContext
     m_uCtx = uEmpty
     m_bUseTls = True
     m_bIsServer = False
@@ -1083,7 +1086,7 @@ Public Function ShutDown() As Boolean
             End If
         End If
         pvFlushSend DEF_TIMEOUT
-        pvResetSendBuffer
+        pvTerminateContext
         m_oSocket.Close_
         '--- success
         ShutDown = True
@@ -1112,7 +1115,7 @@ Public Sub Close_()
             pvHandleShutdown
         End If
         pvFlushSend DEF_TIMEOUT
-        pvResetSendBuffer
+        pvTerminateContext
     End If
     m_oSocket.Close_
 End Sub
@@ -1618,11 +1621,7 @@ Private Function pvValidateRemoteCertificate() As Boolean
         pvValidateRemoteCertificate = True
         Exit Function
     End If
-    TlsTerminate m_uCtx
-    Set m_oValidatedCerts = Nothing
-    Erase m_baRecvBuffer
-    m_lRecvPos = 0
-    pvResetSendBuffer
+    pvTerminateContext
     m_oSocket.Close_
     pvSetLastError vbObjectError, MODULE_NAME & "." & FUNC_NAME, sError
     pvFireOnError vbObjectError, ucsSfdRead
@@ -1716,6 +1715,14 @@ EH:
     PrintError FUNC_NAME
     Resume QH
 End Function
+
+Private Sub pvTerminateContext()
+    TlsTerminate m_uCtx
+    Set m_oValidatedCerts = Nothing
+    Erase m_baRecvBuffer
+    m_lRecvPos = 0
+    pvResetSendBuffer
+End Sub
 
 Private Sub pvResetSendBuffer()
     Erase m_baSendBuffer
@@ -2103,6 +2110,7 @@ Private Sub Class_Initialize()
 End Sub
 
 Private Sub Class_Terminate()
+    pvTerminateContext
     Set m_oSocket = Nothing
     Set m_oAsyncSocket = Nothing
     If m_hRootStore <> 0 Then
