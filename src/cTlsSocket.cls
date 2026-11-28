@@ -793,12 +793,18 @@ Public Function Connect( _
             Optional AlpnProtocols As String) As Boolean
     Const FUNC_NAME     As String = "Connect"
     Dim uEmpty          As UcsTlsContext
+    Dim cCerts          As Collection
+    Dim cPrivKey        As Collection
     
     On Error GoTo EH
     pvSetLastError
+    Set cCerts = LocalCertificates
+    Set cPrivKey = LocalPrivateKey
     pvTerminateContext
     If UseTls Then
         m_uCtx = uEmpty
+        Set LocalCertificates = cCerts
+        Set LocalPrivateKey = cPrivKey
     End If
     m_bUseTls = UseTls
     m_sRemoteHostName = HostAddress
@@ -834,6 +840,8 @@ Public Function StartTls( _
     If TlsIsStarted(m_uCtx) Then
         GoTo QH
     End If
+    Set cCerts = LocalCertificates
+    Set cPrivKey = LocalPrivateKey
     pvTerminateContext
     m_uCtx = uEmpty
     m_bUseTls = True
@@ -858,8 +866,6 @@ Public Function StartTls( _
     If LenB(AlpnProtocols) <> 0 Then
         m_sAlpnProtocols = AlpnProtocols
     End If
-    Set cCerts = LocalCertificates
-    Set cPrivKey = LocalPrivateKey
     If Not TlsInitClient(m_uCtx, m_sRemoteHostName, m_eLocalFeatures, Me, m_sAlpnProtocols) Then
         GoTo QH
     End If
