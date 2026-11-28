@@ -5823,6 +5823,8 @@ End Function
 Private Function pvCryptoEmsaPssEncode(baRetVal() As Byte, baMessage() As Byte, ByVal lBitLen As Long, ByVal lHashSize As Long, ByVal lSaltSize As Long) As Boolean
     Const FUNC_NAME     As String = "CryptoEmsaPssEncode"
     Dim lSize           As Long
+    Dim lEmBits         As Long
+    Dim lEmLen          As Long
     Dim baBuffer()      As Byte
     Dim baHash()        As Byte
     Dim baSalt()        As Byte
@@ -5832,11 +5834,16 @@ Private Function pvCryptoEmsaPssEncode(baRetVal() As Byte, baMessage() As Byte, 
     Dim bMask           As Byte
     
     '--- from RFC 8017, Section 9.1.1.
+    If lBitLen < 2 Or lSaltSize < 0 Then
+        GoTo QH
+    End If
     lSize = (lBitLen + 7) \ 8
+    lEmBits = lBitLen - 1
+    lEmLen = (lEmBits + 7) \ 8
     '--- 2. Let |mHash| = |Hash(M)|, an octet string of length hLen.
     pvArrayHash lHashSize, baMessage, baHash
     '--- 3. If |emLen| < |hLen + sLen + 2|, output "encoding error" and stop.
-    If lSize < lHashSize + lSaltSize + 2 Then
+    If lEmLen < lHashSize + lSaltSize + 2 Then
         GoTo QH
     End If
     '--- 4. Generate a random octet string salt of length sLen; if |sLen| = 0, then salt is the empty string.
@@ -5849,35 +5856,45 @@ Private Function pvCryptoEmsaPssEncode(baRetVal() As Byte, baMessage() As Byte, 
     '--- 5. Let |M'| = (0x)00 00 00 00 00 00 00 00 || mHash || salt;
     pvArrayAllocate baBuffer, 8 + lHashSize + lSaltSize, FUNC_NAME & ".baBuffer"
     Call CopyMemory(baBuffer(8), baHash(0), lHashSize)
-    Call CopyMemory(baBuffer(8 + lHashSize), baSalt(0), lSaltSize)
+    If lSaltSize > 0 Then
+        Call CopyMemory(baBuffer(8 + lHashSize), baSalt(0), lSaltSize)
+    End If
     '--- 6. Let |H| = Hash(M'), an octet string of length hLen.
     pvArrayHash lHashSize, baBuffer, baHash
     '--- 7. Generate an octet string |PS| consisting of |emLen - sLen - hLen - 2| zero octets. The length of PS may be 0.
     '--- 8. Let |DB| = PS || 0x01 || salt; DB is an octet string of length |emLen - hLen - 1|.
-    pvArrayAllocate baRetVal, lSize, FUNC_NAME & ".baRetVal"
-    baRetVal(lSize - lHashSize - lSaltSize - 2) = &H1
-    Call CopyMemory(baRetVal(lSize - lHashSize - lSaltSize - 1), baSalt(0), lSaltSize)
-    Call CopyMemory(baRetVal(lSize - lHashSize - 1), baHash(0), lHashSize)
+    pvArrayAllocate baRetVal, lEmLen, FUNC_NAME & ".baRetVal"
+    baRetVal(lEmLen - lHashSize - lSaltSize - 2) = &H1
+    If lSaltSize > 0 Then
+        Call CopyMemory(baRetVal(lEmLen - lHashSize - lSaltSize - 1), baSalt(0), lSaltSize)
+    End If
+    Call CopyMemory(baRetVal(lEmLen - lHashSize - 1), baHash(0), lHashSize)
     '--- 9. Let |dbMask| = MGF(H, emLen - hLen - 1).
     '--- 10. Let |maskedDB| = DB \xor dbMask.
     pvArrayAllocate baSeed, lHashSize + 4, FUNC_NAME & ".baSeed" '--- leave 4 more bytes at the end for counter
-    Call CopyMemory(baSeed(0), baRetVal(lSize - lHashSize - 1), lHashSize)
+    Call CopyMemory(baSeed(0), baRetVal(lEmLen - lHashSize - 1), lHashSize)
     Do
         pvArrayHash lHashSize, baSeed, baHash
         For lIdx = 0 To UBound(baHash)
             baRetVal(lPos) = baRetVal(lPos) Xor baHash(lIdx)
             lPos = lPos + 1
-            If lPos >= lSize - lHashSize - 1 Then
+            If lPos >= lEmLen - lHashSize - 1 Then
                 Exit Do
             End If
         Next
         pvArrayIncCounter baSeed, lHashSize + 3
     Loop
     '--- 11. Set the leftmost |8 * emLen - emBits| bits of the leftmost octet in |maskedDB| to zero.
-    bMask = &HFF \ (2 ^ (lSize * 8 - lBitLen))
-    baRetVal(0) = baRetVal(0) And (bMask \ 2)
+    bMask = &HFF \ (2 ^ (lEmLen * 8 - lEmBits))
+    baRetVal(0) = baRetVal(0) And bMask
     '--- 12. Let |EM| = maskedDB || H || 0xbc.
-    baRetVal(lSize - 1) = &HBC
+    baRetVal(lEmLen - 1) = &HBC
+    If lEmLen < lSize Then
+        '--- left-pad to modulus byte length for RSA modexp when lBitLen Mod 8 = 1
+        baBuffer = baRetVal
+        pvArrayAllocate baRetVal, lSize, FUNC_NAME & ".baRetVal"
+        Call CopyMemory(baRetVal(lSize - lEmLen), baBuffer(0), lEmLen)
+    End If
     '--- 13. Output EM.
     pvCryptoEmsaPssEncode = True
 QH:
@@ -5886,6 +5903,8 @@ End Function
 Private Function pvCryptoEmsaPssDecode(baMessage() As Byte, baEnc() As Byte, ByVal lBitLen As Long, ByVal lHashSize As Long, ByVal lSaltSize As Long) As Boolean
     Const FUNC_NAME     As String = "CryptoEmsaPssDecode"
     Dim lSize           As Long
+    Dim lEmBits         As Long
+    Dim lEmLen          As Long
     Dim baBuffer()      As Byte
     Dim baSeed()        As Byte
     Dim baHash()        As Byte
@@ -5895,7 +5914,23 @@ Private Function pvCryptoEmsaPssDecode(baMessage() As Byte, baEnc() As Byte, ByV
     Dim bMask           As Byte
     
     '--- from RFC 8017, Section 9.1.2.
+    If lBitLen < 2 Or lSaltSize < 0 Then
+        GoTo QH
+    End If
     lSize = (lBitLen + 7) \ 8
+    If pvArraySize(baEnc) <> lSize Then
+        GoTo QH
+    End If
+    lEmBits = lBitLen - 1
+    lEmLen = (lEmBits + 7) \ 8
+    If lEmLen < lSize Then
+        '--- RFC 8017 section 8.1.2: when modBits Mod 8 = 1, leading byte must be zero
+        If baEnc(0) <> 0 Then
+            GoTo QH
+        End If
+        Call CopyMemory(baEnc(0), baEnc(1), lEmLen)
+        lSize = lEmLen
+    End If
     '--- 3. If |emLen| < |hLen + sLen + 2|, output "inconsistent" and stop.
     If lSize < lHashSize + lSaltSize + 2 Then
         GoTo QH
@@ -5907,8 +5942,8 @@ Private Function pvCryptoEmsaPssDecode(baMessage() As Byte, baEnc() As Byte, ByV
     '--- 5. Let |maskedDB| be the leftmost |emLen - hLen - 1| octets of |EM|, and let |H| be the next |hLen| octets.
     '--- 6. If the leftmost |8 * emLen - emBits| bits of the leftmost octet in |maskedDB| are not all equal to zero,
     '---    output "inconsistent" and stop.
-    bMask = &HFF \ (2 ^ (lSize * 8 - lBitLen))
-    If (baEnc(0) And Not bMask) <> 0 Then
+    bMask = &HFF \ (2 ^ (lSize * 8 - lEmBits))
+    If (baEnc(0) And (&HFF Xor bMask)) <> 0 Then
         GoTo QH
     End If
     '--- 7. Let |dbMask| = MGF(H, emLen - hLen - 1).
@@ -5927,37 +5962,40 @@ Private Function pvCryptoEmsaPssDecode(baMessage() As Byte, baEnc() As Byte, ByV
         pvArrayIncCounter baSeed, lHashSize + 3
     Loop
     '--- 9. Set the leftmost |8 * emLen - emBits| bits of the leftmost octet in |DB| to zero.
-    '--- note: troubles w/ sign bit so use (bMask \ 2) to clear MSB
-    baEnc(0) = baEnc(0) And (bMask \ 2)
+    baEnc(0) = baEnc(0) And bMask
     '--- 10. If the |emLen - hLen - sLen - 2| leftmost octets of |DB| are not zero or if the octet at position
     '---     |emLen - hLen - sLen - 1| (the leftmost position is "position 1") does not have hexadecimal
     '---     value 0x01, output "inconsistent" and stop.
-    For lIdx = 0 To lPos - lHashSize - 2
+    For lIdx = 0 To lPos - lSaltSize - 2
         If baEnc(lIdx) <> 0 Then
             Exit For
         End If
     Next
-    If lIdx <> lPos - lHashSize - 1 Then
+    If lIdx <> lPos - lSaltSize - 1 Then
         GoTo QH
     End If
-    If baEnc(lPos - lHashSize - 1) <> &H1 Then
+    If baEnc(lPos - lSaltSize - 1) <> &H1 Then
         GoTo QH
     End If
     '--- 11. Let |salt| be the last |sLen| octets of |DB|.
-    pvArrayAllocate baSalt, lSaltSize, FUNC_NAME & ".baSalt"
-    Call CopyMemory(baSalt(0), baEnc(lPos - lSaltSize), lSaltSize)
+    If lSaltSize > 0 Then
+        pvArrayAllocate baSalt, lSaltSize, FUNC_NAME & ".baSalt"
+        Call CopyMemory(baSalt(0), baEnc(lPos - lSaltSize), lSaltSize)
+    End If
     '--- 12. Let |M'| = (0x)00 00 00 00 00 00 00 00 || mHash || salt
     pvArrayAllocate baSeed, 8 + lHashSize + lSaltSize, FUNC_NAME & ".baSeed"
     pvArrayHash lHashSize, baMessage, baHash
     Call CopyMemory(baSeed(8), baHash(0), lHashSize)
-    Call CopyMemory(baSeed(8 + lHashSize), baSalt(0), lSaltSize)
+    If lSaltSize > 0 Then
+        Call CopyMemory(baSeed(8 + lHashSize), baSalt(0), lSaltSize)
+    End If
     '--- 13. Let |H'| = Hash(M'), an octet string of length |hLen|.
     pvArrayHash lHashSize, baSeed, baHash
     '--- |H| is still not de-masked in decrypted buffer
     pvArrayAllocate baBuffer, lHashSize, FUNC_NAME & ".baBuffer"
     Call CopyMemory(baBuffer(0), baEnc(lPos), lHashSize)
     '--- 14. If |H| = |H'|, output "consistent." Otherwise, output "inconsistent."
-    If Not pvArrayFastEqual(baHash, baBuffer) Then
+    If Not pvArrayEqual(baHash, baBuffer) Then
         GoTo QH
     End If
     '--- success
