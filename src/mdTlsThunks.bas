@@ -1763,14 +1763,20 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
             End If
             '--- try to decrypt record
             If pvArraySize(.RemoteTrafficKey) > 0 Then
+                If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And .State < ucsTlsStatePostHandshake Then
+                    If lRecordType = TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC And lRecordSize = 1 Then
+                        GoTo Unencrypted
+                    ElseIf lRecordType = TLS_CONTENT_TYPE_ALERT And lRecordSize = 2 Then
+                        If uInput.Data(uInput.Pos) = TLS_ALERT_LEVEL_FATAL Then
+                            GoTo Unencrypted
+                        End If
+                    End If
+                End If
                 '--- check ciphertext size
                 If lRecordSize > TLS_MAX_ENCRYPTED_RECORD_SIZE + .MacSize + .IvExplicitSize Then
                     GoTo RecordOverflow
                 End If
                 If lRecordSize < .TagSize + .MacSize Then
-                    If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
-                        GoTo Unencrypted
-                    End If
                     GoTo RecordMacFailed
                 End If
                 lEnd = uInput.Pos + lRecordSize - .TagSize
@@ -1887,6 +1893,9 @@ Unencrypted:
                 If uInput.Pos + 1 <> lEnd Then
                     GoTo UnexpectedRecordSize
                 End If
+                If uInput.Data(uInput.Pos) <> 1 Then
+                    GoTo UnexpectedRecordType
+                End If
                 If .State = ucsTlsStatePostHandshake Then
                     GoTo UnexpectedRecordType
                 End If
@@ -1950,7 +1959,7 @@ Unencrypted:
                     End If
                 End If
             Case TLS_CONTENT_TYPE_APPDATA
-                If .IsServer And .State < ucsTlsStatePostHandshake Then
+                If .State < ucsTlsStatePostHandshake Or pvArraySize(.RemoteTrafficKey) = 0 Then
                     GoTo UnexpectedRecordType
                 End If
                 pvBufferWriteBlob .DecrBuffer, VarPtr(uInput.Data(uInput.Pos)), lEnd - uInput.Pos
