@@ -2461,7 +2461,7 @@ Private Function pvPkiPkcs12ImportCertificates(sPfxFile As String, sPassword As 
     dwFlags = CRYPT_EXPORTABLE Or IIf(OsVersion <= ucsOsvXp, 0, PKCS12_NO_PERSIST_KEY)
     hPfxStore = PFXImportCertStore(uBlob, StrPtr(sPassword), dwFlags)
     If hPfxStore = 0 And Err.LastDllError <> NTE_BAD_ALGID Then
-        hPfxStore = PFXImportCertStore(baPfx(0), 0, dwFlags)
+        hPfxStore = PFXImportCertStore(uBlob, 0, dwFlags)
     End If
     If hPfxStore = 0 Then
         pvSetLastError Err.LastDllError, MODULE_NAME & "." & FUNC_NAME
