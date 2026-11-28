@@ -1691,9 +1691,15 @@ Private Sub pvTlsBuildAlert(uCtx As UcsTlsContext, uOutput As UcsBuffer, ByVal e
         End If
 #End If
         If .State = ucsTlsStatePostHandshake And .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
+            If pvArraySize(.LocalTrafficKey) > 0 And .LocalTrafficSeqNo = -1 Then
+                GoTo QH
+            End If
             '--- for TLS 1.3 -> tunnel alert through application data traffic protection
             pvArrayByte baTemp, lAlertLevel, eAlertDesc
             pvTlsBuildApplicationData uCtx, uOutput, baTemp, 0, UBound(baTemp) + 1, TLS_CONTENT_TYPE_ALERT
+            GoTo QH
+        End If
+        If pvArraySize(.LocalTrafficKey) > 0 And .LocalTrafficSeqNo = -1 Then
             GoTo QH
         End If
         '--- Record Header
@@ -1783,6 +1789,9 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
                 End If
                 If lRecordSize < .TagSize + .MacSize + .IvExplicitSize + IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13, 1, IIf(.MacSize > 0, IIf(.RemoteEncryptThenMac, .IvSize, 1), 0)) Then
                     GoTo RecordMacFailed
+                End If
+                If .RemoteTrafficSeqNo = -1 Then
+                    GoTo RecordOverflow
                 End If
 RetryDecrypt:
                 uInput.Pos = lRecordPos + 5
@@ -5080,17 +5089,28 @@ End Function
 '= buffer management =====================================================
 
 Private Sub pvBufferWriteRecordStart(uOutput As UcsBuffer, ByVal lContentType As Long, uCtx As UcsTlsContext)
+    Const FUNC_NAME     As String = "pvBufferWriteRecordStart"
     Dim lRecordPos      As Long
     Dim baLocalIV()     As Byte
     
     With uCtx
+        If pvArraySize(.LocalTrafficKey) > 0 Then
+            If .LocalTrafficSeqNo = -1 Then
+                ErrRaise vbObjectError, FUNC_NAME, ERR_ENCRYPTION_FAILED
+            End If
+        End If
         lRecordPos = uOutput.Size
         '--- Record Header
         pvBufferWriteLong uOutput, lContentType
         pvBufferWriteLong uOutput, TLS_RECORD_VERSION, Size:=2
         pvBufferWriteBlockStart uOutput, Size:=2
             If pvArraySize(.LocalTrafficKey) > 0 Then
-                pvArrayXor baLocalIV, .LocalTrafficIV, .LocalTrafficSeqNo
+                If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 And .MacSize > 0 Then
+                    '--- RFC 5246 section 6.2.3.2: TLS 1.2 CBC requires a fresh unpredictable explicit IV per record
+                    pvTlsGetRandom baLocalIV, .IvSize
+                Else
+                    pvArrayXor baLocalIV, .LocalTrafficIV, .LocalTrafficSeqNo
+                End If
                 If .IvExplicitSize > 0 Then '--- AES in TLS 1.2
                     pvBufferWriteBlob uOutput, VarPtr(baLocalIV(.IvSize - .IvExplicitSize)), .IvExplicitSize
                 End If
@@ -5390,7 +5410,11 @@ Private Sub pvArrayXor(baRetVal() As Byte, baArray() As Byte, ByVal lSeqNo As Lo
     Do While lSeqNo <> 0 And lIdx > 0
         lIdx = lIdx - 1
         baRetVal(lIdx) = baRetVal(lIdx) Xor (lSeqNo And &HFF)
-        lSeqNo = (lSeqNo And -&H100&) \ &H100&
+        If lSeqNo < 0 Then
+            lSeqNo = ((lSeqNo And &H7FFFFF00) \ &H100&) Or &H800000
+        Else
+            lSeqNo = lSeqNo \ &H100&
+        End If
     Loop
 End Sub
 
