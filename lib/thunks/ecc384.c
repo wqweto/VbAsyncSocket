@@ -673,7 +673,7 @@ static void vli_mmod_fast384(uint64_t *p_result, uint64_t *p_product)
         }
     }
     
-    while(vli_cmp384(p_product, curve_p_384) > 0)
+    while(vli_cmp384(p_product, curve_p_384) >= 0)
     {
         vli_sub384(p_product, p_product, curve_p_384);
     }
@@ -1040,26 +1040,46 @@ static void mod_sqrt384(uint64_t a[NUM_ECC_DIGITS_384])
     vli_set384(a, l_result);
 }
 
-static void ecc_point_decompress384(EccPoint384 *p_point, const uint8_t p_compressed[ECC_BYTES_384+1])
+static int ecc_point_decompress384(EccPoint384 *p_point, const uint8_t p_compressed[ECC_BYTES_384+1])
 {
     uint64_t _3[NUM_ECC_DIGITS_384] = {3}; /* -a = 3 */
+    uint64_t l_rhs[NUM_ECC_DIGITS_384];
+    uint64_t l_y2[NUM_ECC_DIGITS_384];
+
     ecc_bytes2native384(p_point->x, p_compressed+1);
+    if (vli_cmp384(curve_p_384, p_point->x) != 1) {
+        return 0; /* x >= p */
+    }
+
+    vli_modSquare_fast384(l_rhs, p_point->x); /* rhs = x^2 */
+    vli_modSub384(l_rhs, l_rhs, _3, curve_p_384); /* rhs = x^2 - 3 */
+    vli_modMult_fast384(l_rhs, l_rhs, p_point->x); /* rhs = x^3 - 3x */
+    vli_modAdd384(l_rhs, l_rhs, curve_b_384, curve_p_384); /* rhs = x^3 - 3x + b */
+
     if (p_compressed[0] == 0x04) {
         ecc_bytes2native384(p_point->y, p_compressed+1+ECC_BYTES_384);
-        return;
+        if (vli_cmp384(curve_p_384, p_point->y) != 1) {
+            return 0; /* y >= p */
+        }
+    } else if (p_compressed[0] == 0x02 || p_compressed[0] == 0x03) {
+        vli_set384(p_point->y, l_rhs);
+        mod_sqrt384(p_point->y);
+        if ((p_point->y[0] & 0x01) != (p_compressed[0] & 0x01)) {
+            if (vli_isZero384(p_point->y)) {
+                return 0;
+            }
+            vli_sub384(p_point->y, curve_p_384, p_point->y);
+        }
+    } else {
+        return 0;
     }
-    
-    vli_modSquare_fast384(p_point->y, p_point->x); /* y = x^2 */
-    vli_modSub384(p_point->y, p_point->y, _3, curve_p_384); /* y = x^2 - 3 */
-    vli_modMult_fast384(p_point->y, p_point->y, p_point->x); /* y = x^3 - 3x */
-    vli_modAdd384(p_point->y, p_point->y, curve_b_384, curve_p_384); /* y = x^3 - 3x + b */
-    
-    mod_sqrt384(p_point->y);
-    
-    if((p_point->y[0] & 0x01) != (p_compressed[0] & 0x01))
-    {
-        vli_sub384(p_point->y, curve_p_384, p_point->y);
+
+    if (EccPoint_isZero384(p_point)) {
+        return 0;
     }
+
+    vli_modSquare_fast384(l_y2, p_point->y);
+    return (vli_cmp384(l_y2, l_rhs) == 0);
 }
 
 static int ecc_make_key384(uint8_t p_publicKey[2*ECC_BYTES_384+1], const uint8_t p_privateKey[ECC_BYTES_384])
@@ -1069,16 +1089,15 @@ static int ecc_make_key384(uint8_t p_publicKey[2*ECC_BYTES_384+1], const uint8_t
     unsigned l_tries = 0;
     
     ecc_bytes2native384(l_private, p_privateKey);
-    if(vli_isZero384(l_private))
-    {
-        return 0;
-    }
-    
     /* Make sure the private key is in the range [1, n-1].
         For the supported curves, n is always large enough that we only need to subtract once at most. */
     if(vli_cmp384(curve_n_384, l_private) != 1)
     {
         vli_sub384(l_private, l_private, curve_n_384);
+    }
+    if(vli_isZero384(l_private))
+    {
+        return 0;
     }
 
     EccPoint_mult384(&l_public, &curve_G_384, l_private, NULL);
@@ -1098,7 +1117,8 @@ static int ecdh_shared_secret384(const uint8_t p_publicKey[2*ECC_BYTES_384+1], c
     //uint64_t l_random[NUM_ECC_DIGITS_384];
     uint64_t *l_random = NULL;
     
-    ecc_point_decompress384(&l_public, p_publicKey);
+    if (!ecc_point_decompress384(&l_public, p_publicKey))
+        return 0;
     ecc_bytes2native384(l_private, p_privateKey);
     
     EccPoint384 l_product;
@@ -1112,7 +1132,8 @@ static int ecdh_shared_secret384(const uint8_t p_publicKey[2*ECC_BYTES_384+1], c
 static int ecdh_uncompress_key384(const uint8_t p_compressedKey[ECC_BYTES_384 + 1], uint8_t p_publicKey[2 * ECC_BYTES_384 + 1])
 {
     EccPoint384 l_public;
-    ecc_point_decompress384(&l_public, p_compressedKey);
+    if (!ecc_point_decompress384(&l_public, p_compressedKey))
+        return 0;
     p_publicKey[0] = 4;
     ecc_native2bytes384(p_publicKey + 1, l_public.x);
     ecc_native2bytes384(p_publicKey + ECC_BYTES_384 + 1, l_public.y);
@@ -1198,13 +1219,12 @@ static int ecdsa_sign384(const uint8_t p_privateKey[ECC_BYTES_384], const uint8_
     EccPoint384 p;
     unsigned l_tries = 0;
     
-    if(vli_isZero384(k))
-        return 0;
-    
     if(vli_cmp384(curve_n_384, k) != 1)
     {
         vli_sub384(k, k, curve_n_384);
     }
+    if(vli_isZero384(k))
+        return 0;
     
     /* tmp = k * G */
     EccPoint_mult384(&p, &curve_G_384, k, NULL);
@@ -1226,6 +1246,8 @@ static int ecdsa_sign384(const uint8_t p_privateKey[ECC_BYTES_384], const uint8_
     vli_modAdd384(l_s, l_tmp, l_s, curve_n_384); /* s = e + r*d */
     vli_modInv384(k, k, curve_n_384); /* k = 1 / k */
     vli_modMult384(l_s, l_s, k, curve_n_384); /* s = (e + r*d) / k */
+    if (vli_isZero384(l_s))
+        return 0;
     ecc_native2bytes384(p_signature + ECC_BYTES_384, l_s);
     
     return 1;
@@ -1244,7 +1266,8 @@ static int ecdsa_verify384(const uint8_t p_publicKey[ECC_BYTES_384+1], const uin
     
     uint64_t l_r[NUM_ECC_DIGITS_384], l_s[NUM_ECC_DIGITS_384];
     
-    ecc_point_decompress384(&l_public, p_publicKey);
+    if (!ecc_point_decompress384(&l_public, p_publicKey))
+        return 0;
     ecc_bytes2native384(l_r, p_signature);
     ecc_bytes2native384(l_s, p_signature + ECC_BYTES_384);
     

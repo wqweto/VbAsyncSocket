@@ -39,9 +39,21 @@ static void rsa_modexp(const uint32_t maxbytes, const uint8_t *base_in, const ui
 {
     Bignum base, exp, mod, ret;
 
+    if (maxbytes == 0) {
+        return;
+    }
     base = bignum_from_bytes(base_in, maxbytes);
     exp = bignum_from_bytes(exp_in, maxbytes);
     mod = bignum_from_bytes(mod_in, maxbytes);
+    if (bignum_cmp(mod, bnOne) <= 0) {
+        for (uint32_t i = 0; i < maxbytes; ++i) {
+            ret_out[i] = 0;
+        }
+        freebn(base);
+        freebn(exp);
+        freebn(mod);
+        return;
+    }
     ret = modpow(base, exp, mod);
     for (int i = maxbytes; i--;) {
 	    *ret_out++ = bignum_byte(ret, i);
@@ -62,14 +74,33 @@ static void rsa_crt_modexp(const uint32_t maxbytes, const uint8_t *base_in, cons
                            const uint8_t *p_in, const uint8_t *q_in, const uint8_t *iqmp_in, uint8_t *ret_out)
 {
     Bignum base, exp, mod, p, q, iqmp;
-    Bignum pm1, qm1, pexp, qexp, presult, qresult, diff, multiplier, ret0, ret;
+    Bignum pm1, qm1, pexp, qexp, presult, qresult, qmodp, diff, multiplier, ret0, ret;
 
+    if (maxbytes < 2) {
+        for (uint32_t i = 0; i < maxbytes; ++i) {
+            ret_out[i] = 0;
+        }
+        return;
+    }
     base = bignum_from_bytes(base_in, maxbytes);
     exp = bignum_from_bytes(exp_in, maxbytes);
     mod = bignum_from_bytes(mod_in, maxbytes);
     p = bignum_from_bytes(p_in, maxbytes / 2);
     q = bignum_from_bytes(q_in, maxbytes / 2);
     iqmp = bignum_from_bytes(iqmp_in, maxbytes / 2);
+
+    if (bignum_cmp(p, bnOne) <= 0 || bignum_cmp(q, bnOne) <= 0 || bignum_cmp(mod, bnOne) <= 0) {
+        for (uint32_t i = 0; i < maxbytes; ++i) {
+            ret_out[i] = 0;
+        }
+        freebn(base);
+        freebn(exp);
+        freebn(mod);
+        freebn(p);
+        freebn(q);
+        freebn(iqmp);
+        return;
+    }
 
     /*
      * Reduce the exponent mod phi(p) and phi(q), to save time when
@@ -96,19 +127,19 @@ static void rsa_crt_modexp(const uint32_t maxbytes, const uint8_t *base_in, cons
      * We know that iqmp * q is congruent to 1 * mod p (by definition
      * of iqmp) and to 0 mod q (obviously). So we start with qresult
      * (which is congruent to qresult mod both primes), and add on
-     * (presult-qresult) * (iqmp * q) which adjusts it to be congruent
-     * to presult mod p without affecting its value mod q.
+     * (presult - qresult mod p) * (iqmp * q) which adjusts it to be
+     * congruent to presult mod p without affecting its value mod q.
      */
-    if (bignum_cmp(presult, qresult) < 0) {
+    qmodp = bigmod(qresult, p);
+    if (bignum_cmp(presult, qmodp) < 0) {
         /*
-         * Can't subtract presult from qresult without first adding on
-         * p.
+         * Can't subtract qmodp from presult without first adding on p.
          */
         Bignum tmp = presult;
         presult = bigadd(presult, p);
         freebn(tmp);
     }
-    diff = bigsub(presult, qresult);
+    diff = bigsub(presult, qmodp);
     multiplier = bigmul(iqmp, q);
     ret0 = bigmuladd(multiplier, diff, qresult);
 
@@ -129,6 +160,7 @@ static void rsa_crt_modexp(const uint32_t maxbytes, const uint8_t *base_in, cons
     freebn(qexp);
     freebn(presult);
     freebn(qresult);
+    freebn(qmodp);
     freebn(diff);
     freebn(multiplier);
     freebn(ret0);
