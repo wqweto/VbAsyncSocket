@@ -516,6 +516,8 @@ Public Type UcsTlsContext
     RemoteCertStatuses  As Collection
     RemoteLegacyVerifyData() As Byte
     RemoteLegacyRenegInfo() As Byte
+    RemoteCcsCount      As Long
+    RemoteAlertCount    As Long
     '--- crypto settings
     ExchGroup           As Long
     ExchAlgo            As UcsTlsCryptoAlgorithmsEnum
@@ -1060,7 +1062,7 @@ Private Sub pvTlsBuildClientHello(uCtx As UcsTlsContext, uOutput As UcsBuffer)
                 pvBufferWriteBlockEnd uOutput
                 '--- Extensions
                 pvBufferWriteBlockStart uOutput, Size:=2
-                    If LenB(.RemoteHostName) <> 0 Then
+                    If LenB(.RemoteHostName) <> 0 And Not pvIsIpAddress(.RemoteHostName) Then
                         '--- Extension - Server Name
                         pvBufferWriteLong uOutput, TLS_EXTENSION_SERVER_NAME, Size:=2
                         pvBufferWriteBlockStart uOutput, Size:=2
@@ -1195,7 +1197,7 @@ Private Sub pvTlsBuildClientHello(uCtx As UcsTlsContext, uOutput As UcsBuffer)
                             '--- Extension - Cookie
                             pvBufferWriteLong uOutput, TLS_EXTENSION_COOKIE, Size:=2
                             pvBufferWriteBlockStart uOutput, Size:=2
-                                pvBufferWriteBlockStart uOutput
+                                pvBufferWriteBlockStart uOutput, Size:=2
                                     pvBufferWriteArray uOutput, .HelloRetryCookie
                                 pvBufferWriteBlockEnd uOutput
                             pvBufferWriteBlockEnd uOutput
@@ -1788,13 +1790,16 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
             '--- try to decrypt record
             If pvArraySize(.RemoteTrafficKey) > 0 Then
                 If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And .State < ucsTlsStatePostHandshake Then
-                    If lRecordType = TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC And lRecordSize = 1 Then
+                    If lRecordType = TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC And lRecordSize = 1 And .RemoteCcsCount = 0 Then
                         GoTo Unencrypted
                     ElseIf lRecordType = TLS_CONTENT_TYPE_ALERT And lRecordSize = 2 Then
                         If uInput.Data(uInput.Pos) = TLS_ALERT_LEVEL_FATAL Then
                             GoTo Unencrypted
                         End If
                     End If
+                End If
+                If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And lRecordType <> TLS_CONTENT_TYPE_APPDATA Then
+                    GoTo UnexpectedRecordType
                 End If
                 '--- check ciphertext size
                 If lRecordSize > TLS_MAX_ENCRYPTED_RECORD_SIZE + .MacSize + .IvExplicitSize Then
@@ -1810,9 +1815,6 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
                 bResult = False
                 pvArrayXor baRemoteIV, .RemoteTrafficIV, .RemoteTrafficSeqNo
                 If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
-                    If lRecordType <> TLS_CONTENT_TYPE_APPDATA Then
-                        GoTo UnexpectedRecordType
-                    End If
                     bResult = pvTlsBulkDecrypt(.BulkAlgo, baRemoteIV, .RemoteTrafficKey, uInput.Data, lRecordPos, TLS_AAD_SIZE, uInput.Data, uInput.Pos, lRecordSize)
                 ElseIf .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 Then
                     If .IvExplicitSize > 0 Then '--- AES in TLS 1.2
@@ -1858,7 +1860,7 @@ Private Function pvTlsParseRecord(uCtx As UcsTlsContext, uInput As UcsBuffer, sE
                         End If
                     Loop
                     lRecordType = uInput.Data(lEnd)
-                    If lRecordType = 0 Then
+                    If lRecordType = 0 Or lRecordType = TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC Then
                         GoTo UnexpectedRecordType
                     End If
                 ElseIf .MacSize > 0 Then
@@ -1924,6 +1926,7 @@ Unencrypted:
             End If
             Select Case lRecordType
             Case TLS_CONTENT_TYPE_CHANGE_CIPHER_SPEC
+                .RemoteAlertCount = 0
                 If uInput.Pos + 1 <> lEnd Then
                     GoTo UnexpectedRecordSize
                 End If
@@ -1933,6 +1936,18 @@ Unencrypted:
                 If .State = ucsTlsStatePostHandshake Or .MessBuffer.Size > 0 Then
                     GoTo UnexpectedRecordType
                 End If
+                If .State = ucsTlsStateExpectServerHello And Not .HelloRetryRequest Then
+                    GoTo UnexpectedRecordType
+                End If
+                #If ImplTlsServer Then
+                    If .State = ucsTlsStateExpectClientHello And Not .HelloRetryRequest Then
+                        GoTo UnexpectedRecordType
+                    End If
+                #End If
+                If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And .RemoteCcsCount > 0 Then
+                    GoTo UnexpectedRecordType
+                End If
+                .RemoteCcsCount = .RemoteCcsCount + 1
                 If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 Then
                     If pvArraySize(.RemoteLegacyNextTrafficKey) = 0 Then
                         GoTo UnexpectedRecordType
@@ -1962,11 +1977,23 @@ Unencrypted:
                     #If ImplUseDebugLog Then
                         DebugLog MODULE_NAME, FUNC_NAME, pvTlsGetLastAlert(uCtx) & " (TLS_ALERT_LEVEL_WARNING)"
                     #End If
-                    If .LastAlertCode = uscTlsAlertCloseNotify And .State <> ucsTlsStateShutdown Then
-                        pvTlsSetLastError uCtx, AlertCode:=uscTlsAlertCloseNotify
+                    If .LastAlertCode = uscTlsAlertCloseNotify Then
+                        If .State <> ucsTlsStateShutdown And .State <> ucsTlsStateClosed Then
+                            pvTlsBuildAlert uCtx, .SendBuffer, uscTlsAlertCloseNotify, TLS_ALERT_LEVEL_WARNING
+                        End If
+                        .State = ucsTlsStateClosed
+                    Else
+                        If .ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And .LastAlertCode <> uscTlsAlertUserCanceled Then
+                            GoTo UnexpectedRecordType
+                        End If
+                        .RemoteAlertCount = .RemoteAlertCount + 1
+                        If .RemoteAlertCount > 4 Then
+                            GoTo UnexpectedRecordType
+                        End If
                     End If
                 End Select
             Case TLS_CONTENT_TYPE_HANDSHAKE
+                .RemoteAlertCount = 0
                 If uInput.Pos = lEnd Then
                     GoTo UnexpectedRecordSize
                 End If
@@ -2001,6 +2028,7 @@ Unencrypted:
                     End If
                 End If
             Case TLS_CONTENT_TYPE_APPDATA
+                .RemoteAlertCount = 0
                 If .State < ucsTlsStatePostHandshake Or pvArraySize(.RemoteTrafficKey) = 0 Or .MessBuffer.Size > 0 Then
                     GoTo UnexpectedRecordType
                 End If
@@ -2725,6 +2753,8 @@ RenegotiateClientHello:
                     .CipherSuite = 0
                     .SignatureScheme = 0
                     .PrevRecordType = 0
+                    .RemoteCcsCount = 0
+                    .RemoteAlertCount = 0
                     .HelloRetryRequest = False
                     .HelloRetryCipherSuite = 0
                     .HelloRetryExchGroup = 0
@@ -2755,6 +2785,8 @@ RenegotiateClientHello:
                     .CipherSuite = 0
                     .SignatureScheme = 0
                     .PrevRecordType = 0
+                    .RemoteCcsCount = 0
+                    .RemoteAlertCount = 0
                     Erase .RemoteExchPublic
                     GoTo RenegotiateClientHello
 #End If
@@ -2774,13 +2806,13 @@ RenegotiateClientHello:
                     If lRequestUpdate <> 0 And lRequestUpdate <> 1 Then
                         GoTo UnsupportedRequestUpdate
                     End If
+                    If uInput.Pos <> lInputEnd Then
+                        GoTo UnexpectedMessageType
+                    End If
                     If lRequestUpdate <> 0 Then
                         '--- ack by TLS_HANDSHAKE_KEY_UPDATE w/ update_not_requested(0)
                         pvArrayByte baTemp, TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0
                         pvTlsBuildApplicationData uCtx, .SendBuffer, baTemp, 0, UBound(baTemp) + 1, TLS_CONTENT_TYPE_HANDSHAKE
-                    End If
-                    If uInput.Pos <> lInputEnd Then
-                        GoTo UnexpectedMessageType
                     End If
                     pvTlsDeriveKeyUpdate uCtx, lRequestUpdate <> 0
                 Case IIf(.ProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 And Not .IsServer, TLS_HANDSHAKE_CERTIFICATE_REQUEST, -1)
@@ -3227,6 +3259,10 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
     Dim lAlpnPref       As Long
     Dim lCompression    As Long
     Dim cPrevRemoteExt  As Collection
+    Dim cKeyShareGroups As Collection
+    Dim lRawGroup       As Long
+    Dim bBadEmsExt      As Boolean
+    Dim bClientOffersLegacy As Boolean
     
     On Error GoTo EH
     lExtType = -1
@@ -3235,6 +3271,9 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
         Set .RemoteExtensions = New Collection
         Erase .RemoteLegacyRenegInfo
         .ProtocolVersion = IIf((.LocalFeatures And ucsTlsSupportTls12) <> 0 And Not .HelloRetryRequest, TLS_PROTOCOL_VERSION_TLS12, TLS_PROTOCOL_VERSION_TLS13)
+        If uInput.Pos + 2 > lInputEnd Then
+            GoTo InvalidSize
+        End If
         pvBufferReadLong uInput, .RemoteProtocolVersion, Size:=2
         If .RemoteProtocolVersion < TLS_PROTOCOL_VERSION_TLS12 Then
             GoTo UnsupportedProtocol
@@ -3400,62 +3439,69 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
                             If lExtSize < 2 Then
                                 GoTo InvalidSize
                             End If
+                            Set cKeyShareGroups = New Collection
                             pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lBlockSize
                                 If uInput.Pos + lBlockSize <> lExtEnd Then
                                     GoTo InvalidSize
                                 End If
                                 Do While uInput.Pos + 3 < lExtEnd
                                     pvBufferReadLong uInput, lExchGroup, Size:=2
+                                    lRawGroup = lExchGroup
                                     pvBufferReadBlockStart uInput, Size:=2, BlockSize:=lBlockSize
                                         If lBlockSize = 0 Then
                                             GoTo InvalidRemoteKey
                                         End If
-                                        If uInput.Pos + lBlockSize > lExtEnd Or lBlockSize = 0 Then
+                                        If uInput.Pos + lBlockSize > lExtEnd Then
                                             GoTo InvalidSize
                                         End If
-                                        If .HelloRetryRequest And lExchGroup <> .HelloRetryExchGroup Then
-                                            lExchGroup = 0
+                                        If SearchCollection(cKeyShareGroups, "#" & lRawGroup) Then
+                                            GoTo InvalidRemoteKey
                                         End If
-                                        eExchAlgo = 0
-                                        Select Case lExchGroup
-                                        Case TLS_GROUP_X25519
-                                            eExchAlgo = ucsTlsAlgoExchX25519
-                                        Case TLS_GROUP_SECP256R1
-                                            eExchAlgo = ucsTlsAlgoExchSecp256r1
-                                        Case TLS_GROUP_SECP384R1
-                                            eExchAlgo = ucsTlsAlgoExchSecp384r1
-                                        Case TLS_GROUP_SECP521R1, TLS_GROUP_X448
-                                            '--- unsupported ecc curves
-                                        Case TLS_GROUP_FFDHE_FIRST To TLS_GROUP_FFDHE_LAST
-                                            '--- ffdhe
-                                        Case TLS_GROUP_FFDHE_PRIVATE_USE_FIRST To TLS_GROUP_FFDHE_PRIVATE_USE_LAST, TLS_GROUP_ECDHE_PRIVATE_USE_FIRST To TLS_GROUP_ECDHE_PRIVATE_USE_LAST
-                                            '--- private use
-                                        Case Else
-                                            If (lExchGroup And &HFF) = lExchGroup \ &H100 And (lExchGroup And &HF) = &HA Then
-                                                '--- grease from RFC8701
-                                            Else
-                                                'GoTo UnsupportedExchGroup
-                                            End If
-                                        End Select
-                                        Select Case True
-                                        Case eExchAlgo = 0, Not pvCryptoIsSupported(eExchAlgo)
-                                            lExchGroup = 0
+                                        cKeyShareGroups.Add lRawGroup, "#" & lRawGroup
+                                        If .ExchGroup <> 0 Then
                                             uInput.Pos = uInput.Pos + lBlockSize
-                                        End Select
-                                        If lExchGroup <> 0 Then
-                                            pvTlsSetupExchGroup uCtx, lExchGroup
-                                            pvBufferReadArray uInput, .RemoteExchPublic, lBlockSize
-                                            If Not pvTlsCheckRemoteKey(.ExchGroup, .RemoteExchPublic) Then
-                                                GoTo InvalidRemoteKey
+                                        Else
+                                            If .HelloRetryRequest And lExchGroup <> .HelloRetryExchGroup Then
+                                                lExchGroup = 0
                                             End If
-                                            #If ImplUseDebugLog Then
-                                                DebugLog MODULE_NAME, FUNC_NAME, "With exchange group " & pvTlsGetExchGroupName(.ExchGroup)
-                                            #End If
+                                            eExchAlgo = 0
+                                            Select Case lExchGroup
+                                            Case TLS_GROUP_X25519
+                                                eExchAlgo = ucsTlsAlgoExchX25519
+                                            Case TLS_GROUP_SECP256R1
+                                                eExchAlgo = ucsTlsAlgoExchSecp256r1
+                                            Case TLS_GROUP_SECP384R1
+                                                eExchAlgo = ucsTlsAlgoExchSecp384r1
+                                            Case TLS_GROUP_SECP521R1, TLS_GROUP_X448
+                                                '--- unsupported ecc curves
+                                            Case TLS_GROUP_FFDHE_FIRST To TLS_GROUP_FFDHE_LAST
+                                                '--- ffdhe
+                                            Case TLS_GROUP_FFDHE_PRIVATE_USE_FIRST To TLS_GROUP_FFDHE_PRIVATE_USE_LAST, TLS_GROUP_ECDHE_PRIVATE_USE_FIRST To TLS_GROUP_ECDHE_PRIVATE_USE_LAST
+                                                '--- private use
+                                            Case Else
+                                                If (lExchGroup And &HFF) = lExchGroup \ &H100 And (lExchGroup And &HF) = &HA Then
+                                                    '--- grease from RFC8701
+                                                Else
+                                                    'GoTo UnsupportedExchGroup
+                                                End If
+                                            End Select
+                                            Select Case True
+                                            Case eExchAlgo = 0, Not pvCryptoIsSupported(eExchAlgo)
+                                                lExchGroup = 0
+                                                uInput.Pos = uInput.Pos + lBlockSize
+                                            End Select
+                                            If lExchGroup <> 0 Then
+                                                pvTlsSetupExchGroup uCtx, lExchGroup
+                                                pvBufferReadArray uInput, .RemoteExchPublic, lBlockSize
+                                                If Not pvTlsCheckRemoteKey(.ExchGroup, .RemoteExchPublic) Then
+                                                    GoTo InvalidRemoteKey
+                                                End If
+                                                #If ImplUseDebugLog Then
+                                                    DebugLog MODULE_NAME, FUNC_NAME, "With exchange group " & pvTlsGetExchGroupName(.ExchGroup)
+                                                #End If
+                                            End If
                                         End If
                                     pvBufferReadBlockEnd uInput
-                                    If lExchGroup <> 0 Then
-                                        uInput.Pos = lExtEnd
-                                    End If
                                 Loop
                                 If uInput.Pos <> lExtEnd Then
                                     GoTo InvalidSize
@@ -3522,16 +3568,22 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
                             If lExtSize < 1 Then
                                 GoTo InvalidSize
                             End If
+                            lProtocolVersion = 0
                             pvBufferReadBlockStart uInput, BlockSize:=lBlockSize
                                 If uInput.Pos + lBlockSize <> lExtEnd Or lBlockSize = 0 Or lBlockSize Mod 2 <> 0 Then
                                     GoTo InvalidSize
                                 End If
                                 Do While uInput.Pos + 1 < lExtEnd
-                                    pvBufferReadLong uInput, lProtocolVersion, Size:=2
-                                    If lProtocolVersion = TLS_PROTOCOL_VERSION_TLS13 Then
-                                        uInput.Pos = lExtEnd
-                                    ElseIf lProtocolVersion = TLS_PROTOCOL_VERSION_TLS12 And (.LocalFeatures And ucsTlsSupportTls12) <> 0 Then
-                                        uInput.Pos = lExtEnd
+                                    pvBufferReadLong uInput, lIdx, Size:=2
+                                    If lIdx = TLS_PROTOCOL_VERSION_TLS13 Then
+                                        lProtocolVersion = TLS_PROTOCOL_VERSION_TLS13
+                                    ElseIf lIdx = TLS_PROTOCOL_VERSION_TLS12 Then
+                                        bClientOffersLegacy = True
+                                        If lProtocolVersion = 0 And (.LocalFeatures And ucsTlsSupportTls12) <> 0 And Not .HelloRetryRequest Then
+                                            lProtocolVersion = TLS_PROTOCOL_VERSION_TLS12
+                                        End If
+                                    ElseIf lIdx >= &H300 And lIdx < TLS_PROTOCOL_VERSION_TLS12 Then
+                                        bClientOffersLegacy = True
                                     End If
                                 Loop
                                 If uInput.Pos <> lExtEnd Then
@@ -3557,7 +3609,8 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
                             End If
                         Case IIf((.LocalFeatures And ucsTlsSupportTls12) <> 0, TLS_EXTENSION_EXTENDED_MASTER_SECRET, -1)
                             If lExtSize <> 0 Then
-                                GoTo InvalidSize
+                                bBadEmsExt = True
+                                uInput.Pos = lExtEnd
                             End If
                         Case Else
                             If .HelloRetryRequest Then
@@ -3613,7 +3666,25 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
             If Not SearchCollection(.RemoteExtensions, "#" & lExtType) Then
                 GoTo NoExtension
             End If
+            If Not cKeyShareGroups Is Nothing Then
+                For Each vElem In cKeyShareGroups
+                    If pvTlsIsObsoleteGroup(vElem) Or Not SearchCollection(.RemoteSupportedGroups, "#" & vElem) Then
+                        GoTo InvalidRemoteKey
+                    End If
+                Next
+            End If
+            If Not bClientOffersLegacy And Not .RemoteSupportedGroups Is Nothing Then
+                For Each vElem In .RemoteSupportedGroups
+                    If pvTlsIsObsoleteGroup(vElem) Then
+                        GoTo InvalidRemoteKey
+                    End If
+                Next
+            End If
         Else
+            If bBadEmsExt Then
+                lExtType = TLS_EXTENSION_EXTENDED_MASTER_SECRET
+                GoTo InvalidSize
+            End If
             If pvArraySize(.RemoteLegacyVerifyData) > 0 Then
                 If Not SearchCollection(.RemoteExtensions, "#" & TLS_EXTENSION_RENEGOTIATION_INFO) Then
                     GoTo SecureRenegotiationFailed
@@ -3622,8 +3693,7 @@ Private Function pvTlsParseHandshakeClientHello(uCtx As UcsTlsContext, uInput As
             For Each vElem In Array(TLS_EXTENSION_EXTENDED_MASTER_SECRET, TLS_EXTENSION_ENCRYPT_THEN_MAC, TLS_EXTENSION_RENEGOTIATION_INFO)
                 If SearchCollection(cPrevRemoteExt, "#" & vElem) Then
                     If Not SearchCollection(.RemoteExtensions, "#" & vElem) Then
-                        lExtType = vElem
-                        GoTo NoExtension
+                        GoTo SecureRenegotiationFailed
                     End If
                 End If
             Next
@@ -4429,7 +4499,7 @@ Private Sub pvTlsSetLastError( _
         If LenB(ErrDescription) = 0 And AlertCode = -1 Then
             Set .BlocksStack = Nothing
         Else
-            If AlertCode >= 0 Then
+            If AlertCode >= 0 And ErrDescription <> ERR_FATAL_ALERT Then
                 pvTlsBuildAlert uCtx, .SendBuffer, AlertCode, TLS_ALERT_LEVEL_FATAL
             End If
             .State = ucsTlsStateClosed
@@ -5874,6 +5944,38 @@ Private Function pvIsValidServerName(sName As String) As Boolean
     Next
     '--- success
     pvIsValidServerName = True
+End Function
+
+Private Function pvIsIpAddress(sHost As String) As Boolean
+    Dim vSplit          As Variant
+    Dim lIdx            As Long
+    Dim sPart           As String
+    
+    If InStr(sHost, ":") > 0 Or Left$(sHost, 1) = "[" Then
+        pvIsIpAddress = True
+        Exit Function
+    End If
+    vSplit = Split(sHost, ".")
+    If UBound(vSplit) <> 3 Then
+        Exit Function
+    End If
+    For lIdx = 0 To 3
+        sPart = vSplit(lIdx)
+        If Len(sPart) = 0 Or Len(sPart) > 3 Or sPart Like "*[!0-9]*" Then
+            Exit Function
+        End If
+        If CLng(sPart) > 255 Then
+            Exit Function
+        End If
+    Next
+    pvIsIpAddress = True
+End Function
+
+Private Function pvTlsIsObsoleteGroup(ByVal lGroup As Long) As Boolean
+    Select Case lGroup
+    Case 1 To 22, 26 To 28, &HFF01&, &HFF02&
+        pvTlsIsObsoleteGroup = True
+    End Select
 End Function
 
 '=========================================================================

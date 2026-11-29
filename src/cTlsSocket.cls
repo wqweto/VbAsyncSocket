@@ -901,6 +901,9 @@ Public Function ReceiveText( _
     Dim baBuffer()      As Byte
     
     On Error GoTo EH
+    If m_bUseTls And m_lRecvPos = 0 And TlsIsClosed(m_uCtx) Then
+        GoTo QH
+    End If
     pvSetLastError
     If m_bUseTls Then
         If ReceiveArray(baBuffer) Then
@@ -909,6 +912,7 @@ Public Function ReceiveText( _
     Else
         ReceiveText = m_oSocket.ReceiveText(HostAddress, HostPort, CodePage)
     End If
+QH:
     Exit Function
 EH:
     PrintError FUNC_NAME
@@ -921,12 +925,12 @@ Public Function ReceiveArray( _
     Const FUNC_NAME     As String = "ReceiveArray"
     
     On Error GoTo EH
+    If m_bUseTls And m_lRecvPos = 0 And TlsIsClosed(m_uCtx) Then
+        GoTo QH
+    End If
     pvSetLastError
     If m_bUseTls Then
         If m_lRecvPos = 0 Then
-            If TlsIsClosed(m_uCtx) Then
-                GoTo QH
-            End If
             If Not pvHandleReceive() Then
                 GoTo QH
             End If
@@ -959,6 +963,9 @@ Public Function Receive( _
     Const FUNC_NAME     As String = "Receive"
     
     On Error GoTo EH
+    If m_bUseTls And BufLen <> 0 And m_lRecvPos = 0 And TlsIsClosed(m_uCtx) Then
+        GoTo QH
+    End If
     pvSetLastError
     If m_bUseTls Then
         If BufLen = 0 Then
@@ -966,9 +973,6 @@ Public Function Receive( _
             GoTo QH
         End If
         If m_lRecvPos = 0 Then
-            If TlsIsClosed(m_uCtx) Then
-                GoTo QH
-            End If
             If Not pvHandleReceive() Then
                 GoTo QH
             End If
@@ -1464,6 +1468,12 @@ Public Function SyncWaitForEvent( _
     Dim lErrNumber      As Long
     
     On Error GoTo EH
+    If m_bUseTls And (EventMask And LNG_MASK) <> 0 And TlsIsClosed(m_uCtx) Then
+        TlsGetLastError m_uCtx, lErrNumber
+        If lErrNumber <> 0 Then
+            GoTo QH
+        End If
+    End If
     pvSetLastError
     If m_bUseTls And (EventMask And LNG_MASK) <> 0 Then
         dblTimer = TimerEx
@@ -1601,6 +1611,12 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
     If Not bResult Then
         pvFireOnError LastError.Number, ucsSfdRead
         GoTo QH
+    End If
+    If Not Flush And TlsIsClosed(m_uCtx) Then
+        If pvFireBeforeNotify(ucsSfdClose) Then
+            pvFireOnClose
+            pvFireAfterNotify ucsSfdClose
+        End If
     End If
     '--- success
     pvHandleReceive = True
