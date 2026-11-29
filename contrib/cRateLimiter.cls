@@ -63,7 +63,7 @@ Private m_cEvents               As Collection
 Private m_dblCurSize            As Double
 Private m_dblStartTime          As Double
 Private m_pTimer                As IUnknown
-Private m_bInSet                As Boolean
+Private m_lQueuedReadBytes      As Long
 
 '=========================================================================
 ' Error handling
@@ -95,7 +95,7 @@ Public Function Init(oSocket As cTlsSocket, ByVal LimitInBytes As Long) As Boole
     Set m_oSocket = oSocket
     m_dblLimit = LimitInBytes
     m_dblCurSize = 0
-    m_bInSet = False
+    m_lQueuedReadBytes = 0
     Set m_pTimer = Nothing
     Set m_cEvents = New Collection
     m_dblStartTime = TimerEx
@@ -109,20 +109,42 @@ End Function
 Public Function TimerProc() As Long
 Attribute TimerProc.VB_MemberFlags = "40"
     Const FUNC_NAME     As String = "TimerProc"
+    Dim cPending        As Collection
     Dim eEvent          As UcsAsyncSocketEventMaskEnum
+    Dim lBytes          As Long
+    Dim lDelay          As Long
     
     On Error GoTo EH
-    m_bInSet = True
     Set m_pTimer = Nothing
-    Do While m_cEvents.Count > 0
-        eEvent = m_cEvents.Item(1)
-        m_cEvents.Remove 1
+    Set cPending = m_cEvents
+    Set m_cEvents = New Collection
+    Do While cPending.Count > 0
+        eEvent = cPending.Item(1)
+        cPending.Remove 1
         If Not m_oSocket Is Nothing Then
-            m_oSocket.PostEvent eEvent, Immediate:=True
+            If m_cEvents.Count > 0 Or Not m_pTimer Is Nothing Then
+                m_cEvents.Add eEvent
+            Else
+                If eEvent = ucsSfdRead Or eEvent = ucsSfdClose Then
+                    lBytes = m_oSocket.AvailableBytes
+                    If lBytes > m_lQueuedReadBytes Then
+                        m_dblCurSize = m_dblCurSize + (lBytes - m_lQueuedReadBytes)
+                        m_lQueuedReadBytes = lBytes
+                        lDelay = pvCalcWaitTime(m_dblCurSize, m_dblLimit, TimerEx - m_dblStartTime)
+                        If lDelay > 0 Then
+                            m_cEvents.Add eEvent
+                            Set m_pTimer = InitFireOnceTimerThunk(Me, pvAddressOfTimerProc.TimerProc(), Delay:=lDelay)
+                            GoTo NextEvent
+                        End If
+                    End If
+                    m_lQueuedReadBytes = 0
+                End If
+                m_oSocket.PostEvent eEvent, Immediate:=True
+            End If
         End If
+NextEvent:
     Loop
 QH:
-    m_bInSet = False
     Exit Function
 EH:
     PrintError FUNC_NAME
@@ -283,22 +305,31 @@ End Property
 
 Private Sub m_oSocket_BeforeNotify(ByVal EventMask As UcsAsyncSocketEventMaskEnum, Cancel As Boolean)
     Const FUNC_NAME     As String = "m_oSocket_BeforeNotify"
+    Dim lBytes          As Long
     Dim lDelay          As Long
     
     On Error GoTo EH
-    If m_bInSet Then
-        Exit Sub
-    End If
     Select Case EventMask
-    Case ucsSfdRead, ucsSfdWrite
-        If EventMask = ucsSfdRead Then
-            m_dblCurSize = m_dblCurSize + m_oSocket.AvailableBytes
-        Else
-            m_dblCurSize = m_dblCurSize + m_oSocket.LastSendBytes
+    Case ucsSfdRead, ucsSfdClose
+        lBytes = m_oSocket.AvailableBytes
+        If m_lQueuedReadBytes > 0 Then
+            lBytes = lBytes - m_lQueuedReadBytes
+        End If
+        If lBytes > 0 Then
+            m_dblCurSize = m_dblCurSize + lBytes
+        End If
+        lDelay = pvCalcWaitTime(m_dblCurSize, m_dblLimit, TimerEx - m_dblStartTime)
+    Case ucsSfdWrite
+        lBytes = m_oSocket.LastSendBytes
+        If lBytes > 0 Then
+            m_dblCurSize = m_dblCurSize + lBytes
         End If
         lDelay = pvCalcWaitTime(m_dblCurSize, m_dblLimit, TimerEx - m_dblStartTime)
     End Select
     If lDelay > 0 Or m_cEvents.Count > 0 Then
+        If (EventMask = ucsSfdRead Or EventMask = ucsSfdClose) And lBytes > 0 Then
+            m_lQueuedReadBytes = m_lQueuedReadBytes + lBytes
+        End If
         m_cEvents.Add EventMask
         Cancel = True
         If lDelay > 0 Or m_pTimer Is Nothing Then
