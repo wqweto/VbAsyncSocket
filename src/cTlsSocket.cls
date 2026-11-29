@@ -1151,12 +1151,17 @@ Public Sub PostEvent(ByVal EventMask As UcsAsyncSocketEventMaskEnum, Optional By
             TlsTerminate m_uCtx
         End Select
         pvFireAfterNotify EventMask
-        If EventMask = ucsSfdRead And AvailableBytes = 0 Then
+        If EventMask = ucsSfdRead And AvailableBytes = 0 And Not m_oSocket.IsClosed Then
             If m_oSocket.AvailableBytes > 0 Then
-                pvFireOnReceive
-                pvFireAfterNotify EventMask
+                If m_bUseTls Then
+                    pvHandleReceive
+                Else
+                    m_oSocket.PostEvent ucsSfdRead
+                End If
             End If
-            m_oSocket.Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
+            If AvailableBytes = 0 And Not m_oSocket.IsClosed Then
+                m_oSocket.Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
+            End If
         End If
     Else
         m_oSocket.PostEvent EventMask, Immediate
@@ -1539,6 +1544,7 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
     Dim baRecv()        As Byte
     Dim bResult         As Boolean
     Dim lPrevSize       As Long
+    Dim bTlsClosed      As Boolean
     
     On Error GoTo EH
     bResult = True
@@ -1602,6 +1608,7 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
             End If
         End If
     Loop While Flush And pvArraySize(baRecv) > 0
+    bTlsClosed = TlsIsClosed(m_uCtx)
     If m_lRecvPos > lPrevSize Then
         If pvFireBeforeNotify(ucsSfdRead) Then
             pvFireOnReceive
@@ -1612,7 +1619,7 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
         pvFireOnError LastError.Number, ucsSfdRead
         GoTo QH
     End If
-    If Not Flush And TlsIsClosed(m_uCtx) Then
+    If Not Flush And bTlsClosed And Not m_oSocket.IsClosed Then
         If pvFireBeforeNotify(ucsSfdClose) Then
             pvFireOnClose
             pvFireAfterNotify ucsSfdClose
@@ -2129,7 +2136,7 @@ Private Sub m_oAsyncSocket_AfterNotify(ByVal EventMask As UcsAsyncSocketEventMas
     
     On Error GoTo EH
     If m_bUseTls Then
-        If EventMask = ucsSfdRead And AvailableBytes = 0 Then
+        If EventMask = ucsSfdRead And AvailableBytes = 0 And Not m_oSocket.IsClosed Then
             m_oSocket.Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
         End If
     Else
