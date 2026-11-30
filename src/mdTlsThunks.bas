@@ -3103,7 +3103,6 @@ Private Function pvTlsParseHandshakeServerHello(uCtx As UcsTlsContext, uInput As
                 lExtType = TLS_EXTENSION_COOKIE
                 GoTo UnexpectedExtension
             End If
-            .ExchGroup = 0
             Erase .RemoteExchPublic
         Else
             If SearchCollection(.RemoteExtensions, "#" & TLS_EXTENSION_ALPN) Then
