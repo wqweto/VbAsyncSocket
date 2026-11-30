@@ -2885,11 +2885,44 @@ Private Property Get TimerEx() As Double
 End Property
 
 Private Function ToBase64Array(baData() As Byte) As String
-    With CreateObject("MSXML2.DOMDocument").createElement("dummy")
-        .DataType = "bin.base64"
-        .NodeTypedValue = baData
-        ToBase64Array = .Text
-    End With
+    Static aEnc()       As Byte
+    Dim lIdx            As Long
+    Dim lLen            As Long
+    Dim lTriplet        As Long
+    Dim baOut()         As Byte
+    Dim lOutIdx         As Long
+    
+    lLen = pvArraySize(baData)
+    If lLen = 0 Then
+        Exit Function
+    End If
+    If pvArraySize(aEnc) = 0 Then
+        aEnc = StrConv("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", vbFromUnicode)
+    End If
+    ReDim baOut(0 To ((lLen + 2) \ 3) * 4 - 1) As Byte
+    For lIdx = 0 To lLen - 3 Step 3
+        lTriplet = baData(lIdx) * &H10000 Or baData(lIdx + 1) * &H100& Or baData(lIdx + 2)
+        baOut(lOutIdx + 0) = aEnc((lTriplet \ &H40000) And &H3F)
+        baOut(lOutIdx + 1) = aEnc((lTriplet \ &H1000&) And &H3F)
+        baOut(lOutIdx + 2) = aEnc((lTriplet \ &H40&) And &H3F)
+        baOut(lOutIdx + 3) = aEnc(lTriplet And &H3F)
+        lOutIdx = lOutIdx + 4
+    Next
+    Select Case lLen - lIdx
+    Case 1
+        lTriplet = baData(lIdx) * &H10000
+        baOut(lOutIdx + 0) = aEnc((lTriplet \ &H40000) And &H3F)
+        baOut(lOutIdx + 1) = aEnc((lTriplet \ &H1000&) And &H3F)
+        baOut(lOutIdx + 2) = 61
+        baOut(lOutIdx + 3) = 61
+    Case 2
+        lTriplet = baData(lIdx) * &H10000 Or baData(lIdx + 1) * &H100&
+        baOut(lOutIdx + 0) = aEnc((lTriplet \ &H40000) And &H3F)
+        baOut(lOutIdx + 1) = aEnc((lTriplet \ &H1000&) And &H3F)
+        baOut(lOutIdx + 2) = aEnc((lTriplet \ &H40&) And &H3F)
+        baOut(lOutIdx + 3) = 61
+    End Select
+    ToBase64Array = StrConv(baOut, vbUnicode)
 End Function
 
 '=========================================================================

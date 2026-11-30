@@ -133,7 +133,7 @@ Private Const CERT_CHAIN_POLICY_SSL                     As Long = 4
 Private Const AUTHTYPE_SERVER                           As Long = 2
 Private Const SECURITY_FLAG_IGNORE_REVOCATION           As Long = &H80
 Private Const SECURITY_FLAG_IGNORE_UNKNOWN_CA           As Long = &H100
-'--- for WSAStringToAddressW
+'--- for WSAStringToAddressA
 Private Const AF_INET6                                  As Long = 23
 '--- for CertFindCertificateInStore
 Private Const CERT_FIND_ANY                             As Long = 0
@@ -181,7 +181,7 @@ Private Declare Function GetVersion Lib "kernel32" () As Long
 Private Declare Function ArrPtr Lib "msvbvm60" Alias "VarPtr" (Ptr() As Any) As Long
 Private Declare Function vbaObjSetAddref Lib "msvbvm60" Alias "__vbaObjSetAddref" (oDest As Any, ByVal lSrcPtr As Long) As Long
 '--- advapi32
-Private Declare Function CryptAcquireContext Lib "advapi32" Alias "CryptAcquireContextW" (phProv As Long, pszContainer As Any, pszProvider As Any, ByVal dwProvType As Long, ByVal dwFlags As Long) As Long
+Private Declare Function CryptAcquireContext Lib "advapi32" Alias "CryptAcquireContextA" (phProv As Long, ByVal pszContainer As String, ByVal pszProvider As String, ByVal dwProvType As Long, ByVal dwFlags As Long) As Long
 Private Declare Function CryptReleaseContext Lib "advapi32" (ByVal hProv As Long, ByVal dwFlags As Long) As Long
 Private Declare Function CryptGenKey Lib "advapi32" (ByVal hProv As Long, ByVal AlgId As Long, ByVal dwFlags As Long, phKey As Long) As Long
 Private Declare Function CryptDestroyKey Lib "advapi32" (ByVal hKey As Long) As Long
@@ -206,7 +206,7 @@ Private Declare Function CertFreeCertificateChainEngine Lib "crypt32" (ByVal hCh
 Private Declare Function CertGetCertificateChain Lib "crypt32" (ByVal hChainEngine As Long, ByVal pCertContext As Long, ByVal pTime As Long, ByVal hAdditionalStore As Long, pChainPara As Any, ByVal dwFlags As Long, ByVal pvReserved As Long, ppChainContext As Long) As Long
 Private Declare Function CertFreeCertificateChain Lib "crypt32" (ByVal pChainContext As Long) As Long
 Private Declare Function CertVerifyCertificateChainPolicy Lib "crypt32" (ByVal pszPolicyOID As Long, ByVal pChainContext As Long, pPolicyPara As Any, pPolicyStatus As Any) As Long
-Private Declare Function WSAStringToAddressW Lib "ws2_32" (ByVal AddressString As Long, ByVal AddressFamily As Long, ByVal lpProtocolInfo As Long, lpAddress As Any, lpAddressLength As Long) As Long
+Private Declare Function WSAStringToAddressA Lib "ws2_32" (ByVal AddressString As String, ByVal AddressFamily As Long, ByVal lpProtocolInfo As Long, lpAddress As Any, lpAddressLength As Long) As Long
 Private Declare Function CertFindExtension Lib "crypt32" (ByVal pszObjId As String, ByVal cExtensions As Long, ByVal rgExtensions As Long) As Long
 Private Declare Function CertFindCertificateInStore Lib "crypt32" (ByVal hCertStore As Long, ByVal dwCertEncodingType As Long, ByVal dwFindFlags As Long, ByVal dwFindType As Long, pvFindPara As Any, ByVal pPrevCertContext As Long) As Long
 Private Declare Function CertSetCertificateContextProperty Lib "crypt32" (ByVal pCertContext As Long, ByVal dwPropId As Long, ByVal dwFlags As Long, pvData As Any) As Long
@@ -2826,21 +2826,28 @@ Private Function pvPkiGenerSelfSignedCertificate(cCerts As Collection, cPrivKey 
         .dwFlags = CRYPT_VERIFYCONTEXT
         .dwKeySpec = AT_KEYEXCHANGE
     End With
-    If CryptAcquireContext(hProv, ByVal uProvInfo.pwszContainerName, ByVal uProvInfo.pwszProvName, uProvInfo.dwProvType, uProvInfo.dwFlags) = 0 Then
+    If CryptAcquireContext(hProv, vbNullString, vbNullString, uProvInfo.dwProvType, uProvInfo.dwFlags) = 0 Then
         hResult = Err.LastDllError
         sApiSource = "CryptAcquireContext"
         GoTo QH
     End If
     If CryptGenKey(hProv, uProvInfo.dwKeySpec, RSA1024BIT_KEY Or CRYPT_EXPORTABLE, hKey) = 0 Then
-        hResult = Err.LastDllError
-        sApiSource = "CryptGenKey"
-        GoTo QH
+        If CryptGenKey(hProv, uProvInfo.dwKeySpec, CRYPT_EXPORTABLE, hKey) = 0 Then
+            hResult = Err.LastDllError
+            sApiSource = "CryptGenKey"
+            GoTo QH
+        End If
     End If
     If Left$(Subject, 3) <> "CN=" Then
         If LenB(Subject) = 0 Then
             Subject = LCase$(Environ$("COMPUTERNAME") & IIf(LenB(Environ$("USERDNSDOMAIN")) <> 0, "." & Environ$("USERDNSDOMAIN"), vbNullString))
+            If LenB(Subject) = 0 Then
+                Subject = "localhost"
+            End If
         End If
-        sName = "CN=""" & Replace(Subject, """", """""") & """" & ",OU=""" & Replace(Environ$("USERDOMAIN") & "\" & Environ$("USERNAME"), """", """""") & """,O=""VbAsyncSocket Self-Signed Certificate"""
+        sName = "CN=""" & Replace(Subject, """", """""") & """" & _
+            IIf(LenB(Environ$("USERNAME")) <> 0, ",OU=""" & Replace(Environ$("USERDOMAIN") & "\" & Environ$("USERNAME"), """", """""") & """", vbNullString) & _
+            ",O=""VbAsyncSocket Self-Signed Certificate"""
     Else
         sName = Subject
     End If
@@ -2949,14 +2956,16 @@ Private Function pvPkiCertValidate(ByVal sHostName As String, cCerts As Collecti
             sApiSource = "CertAddEncodedCertificateToStore"
             GoTo QH
         End If
-        If SearchCollection(cStatuses, lIdx, RetVal:=baCert) Then
-            If pvArraySize(baCert) > 0 Then
-                uProp.cbData = pvArraySize(baCert)
-                uProp.pbData = VarPtr(baCert(0))
-                If CertSetCertificateContextProperty(pCertContext, CERT_OCSP_RESPONSE_PROP_ID, CERT_SET_PROPERTY_IGNORE_PERSIST_ERROR_FLAG, uProp) = 0 Then
-                    hResult = Err.LastDllError
-                    sApiSource = "CertSetCertificateContextProperty(CERT_OCSP_RESPONSE_PROP_ID)"
-                    GoTo QH
+        If OsVersion >= ucsOsvVista Then
+            If SearchCollection(cStatuses, lIdx, RetVal:=baCert) Then
+                If pvArraySize(baCert) > 0 Then
+                    uProp.cbData = pvArraySize(baCert)
+                    uProp.pbData = VarPtr(baCert(0))
+                    If CertSetCertificateContextProperty(pCertContext, CERT_OCSP_RESPONSE_PROP_ID, CERT_SET_PROPERTY_IGNORE_PERSIST_ERROR_FLAG, uProp) = 0 Then
+                        hResult = Err.LastDllError
+                        sApiSource = "CertSetCertificateContextProperty(CERT_OCSP_RESPONSE_PROP_ID)"
+                        GoTo QH
+                    End If
                 End If
             End If
         End If
@@ -3063,7 +3072,7 @@ Private Function pvPkiParseIpAddress(ByVal sHostName As String, baRetVal() As By
     End If
     If InStr(sHostName, ":") > 0 Then
         lLen = UBound(baSockAddr) + 1
-        If WSAStringToAddressW(StrPtr(sHostName), AF_INET6, 0, baSockAddr(0), lLen) = 0 Then
+        If WSAStringToAddressA(sHostName, AF_INET6, 0, baSockAddr(0), lLen) = 0 Then
             If baSockAddr(2) = 0 And baSockAddr(3) = 0 Then
                 ReDim baRetVal(0 To 15) As Byte
                 Call CopyMemory(baRetVal(0), baSockAddr(8), 16)
@@ -3433,7 +3442,7 @@ Private Function pvPkiExportPrivateKey(ByVal pCertContext As Long, ByVal bDelete
     Dim vErr            As Variant
 
     On Error GoTo EH
-    dwFlags = CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG Or CRYPT_ACQUIRE_SILENT_FLAG ' Or CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG
+    dwFlags = IIf(OsVersion >= ucsOsvVista, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, 0) Or CRYPT_ACQUIRE_SILENT_FLAG ' Or CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG
     If CryptAcquireCertificatePrivateKey(pCertContext, dwFlags, 0, hProv, lKeySpec, lFree) = 0 Then
         dwFlags = (dwFlags Or CRYPT_ACQUIRE_CACHE_FLAG) And Not CRYPT_ACQUIRE_SILENT_FLAG
         If CryptAcquireCertificatePrivateKey(pCertContext, dwFlags, 0, hProv, lKeySpec, lFree) = 0 Then
@@ -3534,7 +3543,7 @@ QH:
         Call NCryptFreeObject(hNProv)
     End If
     If bDeleteKeyset And uProvInfo.pwszContainerName <> 0 Then
-        Call CryptAcquireContext(0, ByVal uProvInfo.pwszContainerName, ByVal uProvInfo.pwszProvName, uProvInfo.dwProvType, uProvInfo.dwFlags Or CRYPT_DELETEKEYSET)
+        Call CryptAcquireContext(0, pvToStringW(uProvInfo.pwszContainerName), pvToStringW(uProvInfo.pwszProvName), uProvInfo.dwProvType, uProvInfo.dwFlags Or CRYPT_DELETEKEYSET)
     End If
     If LenB(sApiSource) <> 0 Then
         ErrRaise IIf(hResult < 0, hResult, hResult Or LNG_FACILITY_WIN32), FUNC_NAME & "." & sApiSource

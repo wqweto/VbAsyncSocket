@@ -94,6 +94,7 @@ Private Const CERT_STORE_ADD_USE_EXISTING               As Long = 2
 Private Const PROV_RSA_FULL                             As Long = 1
 Private Const CRYPT_NEWKEYSET                           As Long = &H8
 Private Const CRYPT_DELETEKEYSET                        As Long = &H10
+Private Const CRYPT_VERIFYCONTEXT                       As Long = &HF0000000
 Private Const AT_KEYEXCHANGE                            As Long = 1
 '--- for CertGetCertificateContextProperty
 Private Const CERT_KEY_PROV_INFO_PROP_ID                As Long = 2
@@ -124,20 +125,22 @@ Private Declare Function vbaObjSetAddref Lib "msvbvm60" Alias "__vbaObjSetAddref
 Private Declare Function lstrlenA Lib "kernel32" (ByVal lpStr As Long) As Long
 Private Declare Function lstrlenW Lib "kernel32" (ByVal lpStr As Long) As Long
 Private Declare Function LocalFree Lib "kernel32" (ByVal hMem As Long) As Long
-Private Declare Function FormatMessage Lib "kernel32" Alias "FormatMessageW" (ByVal dwFlags As Long, ByVal lpSource As Long, ByVal dwMessageId As Long, ByVal dwLanguageId As Long, ByVal lpBuffer As Long, ByVal nSize As Long, ByVal Args As Long) As Long
+Private Declare Function FormatMessage Lib "kernel32" Alias "FormatMessageA" (ByVal dwFlags As Long, ByVal lpSource As Long, ByVal dwMessageId As Long, ByVal dwLanguageId As Long, ByVal lpBuffer As String, ByVal nSize As Long, ByVal Args As Long) As Long
+Private Declare Function GetVersion Lib "kernel32" () As Long
+Private Declare Function GetVersionEx Lib "kernel32" Alias "GetVersionExA" (lpVersionInformation As Any) As Long
 '--- msvbvm60
 Private Declare Function ArrPtr Lib "msvbvm60" Alias "VarPtr" (Ptr() As Any) As Long
-'--- security
-Private Declare Function AcquireCredentialsHandle Lib "security" Alias "AcquireCredentialsHandleW" (ByVal pszPrincipal As Long, ByVal pszPackage As Long, ByVal fCredentialUse As Long, ByVal pvLogonId As Long, pAuthData As Any, ByVal pGetKeyFn As Long, ByVal pvGetKeyArgument As Long, phCredential As Currency, ByVal ptsExpiry As Long) As Long
-Private Declare Function FreeCredentialsHandle Lib "security" (phContext As Currency) As Long
-Private Declare Function AcceptSecurityContext Lib "security" (phCredential As Currency, ByVal phContext As Long, pInput As Any, ByVal fContextReq As Long, ByVal TargetDataRep As Long, phNewContext As Currency, pOutput As Any, pfContextAttr As Long, ByVal ptsExpiry As Long) As Long
-Private Declare Function InitializeSecurityContext Lib "security" Alias "InitializeSecurityContextW" (phCredential As Currency, ByVal phContext As Long, ByVal pszTargetName As Long, ByVal fContextReq As Long, ByVal Reserved1 As Long, ByVal TargetDataRep As Long, pInput As Any, ByVal Reserved2 As Long, phNewContext As Currency, pOutput As Any, pfContextAttr As Long, ByVal ptsExpiry As Long) As Long
-Private Declare Function DeleteSecurityContext Lib "security" (phContext As Currency) As Long
-Private Declare Function FreeContextBuffer Lib "security" (ByVal pvContextBuffer As Long) As Long
-Private Declare Function QueryContextAttributes Lib "security" Alias "QueryContextAttributesW" (phContext As Currency, ByVal ulAttribute As Long, pBuffer As Any) As Long
-Private Declare Function DecryptMessage Lib "security" (phContext As Currency, pMessage As Any, ByVal MessageSeqNo As Long, ByVal pfQOP As Long) As Long
-Private Declare Function EncryptMessage Lib "security" (phContext As Currency, ByVal fQOP As Long, pMessage As Any, ByVal MessageSeqNo As Long) As Long
-Private Declare Function ApplyControlToken Lib "security" (phContext As Currency, pInput As Any) As Long
+'--- secur32
+Private Declare Function AcquireCredentialsHandle Lib "secur32" Alias "AcquireCredentialsHandleA" (ByVal pszPrincipal As String, ByVal pszPackage As String, ByVal fCredentialUse As Long, ByVal pvLogonId As Long, pAuthData As Any, ByVal pGetKeyFn As Long, ByVal pvGetKeyArgument As Long, phCredential As Currency, ByVal ptsExpiry As Long) As Long
+Private Declare Function FreeCredentialsHandle Lib "secur32" (phContext As Currency) As Long
+Private Declare Function AcceptSecurityContext Lib "secur32" (phCredential As Currency, ByVal phContext As Long, pInput As Any, ByVal fContextReq As Long, ByVal TargetDataRep As Long, phNewContext As Currency, pOutput As Any, pfContextAttr As Long, ByVal ptsExpiry As Long) As Long
+Private Declare Function InitializeSecurityContext Lib "secur32" Alias "InitializeSecurityContextA" (phCredential As Currency, ByVal phContext As Long, ByVal pszTargetName As String, ByVal fContextReq As Long, ByVal Reserved1 As Long, ByVal TargetDataRep As Long, pInput As Any, ByVal Reserved2 As Long, phNewContext As Currency, pOutput As Any, pfContextAttr As Long, ByVal ptsExpiry As Long) As Long
+Private Declare Function DeleteSecurityContext Lib "secur32" (phContext As Currency) As Long
+Private Declare Function FreeContextBuffer Lib "secur32" (ByVal pvContextBuffer As Long) As Long
+Private Declare Function QueryContextAttributes Lib "secur32" Alias "QueryContextAttributesA" (phContext As Currency, ByVal ulAttribute As Long, pBuffer As Any) As Long
+Private Declare Function DecryptMessage Lib "secur32" (phContext As Currency, pMessage As Any, ByVal MessageSeqNo As Long, ByVal pfQOP As Long) As Long
+Private Declare Function EncryptMessage Lib "secur32" (phContext As Currency, ByVal fQOP As Long, pMessage As Any, ByVal MessageSeqNo As Long) As Long
+Private Declare Function ApplyControlToken Lib "secur32" (phContext As Currency, pInput As Any) As Long
 '--- crypt32
 Private Declare Function CryptDecodeObjectEx Lib "crypt32" (ByVal dwCertEncodingType As Long, ByVal lpszStructType As Any, pbEncoded As Any, ByVal cbEncoded As Long, ByVal dwFlags As Long, ByVal pDecodePara As Long, pvStructInfo As Any, pcbStructInfo As Long) As Long
 Private Declare Function CertOpenStore Lib "crypt32" (ByVal lpszStoreProvider As Long, ByVal dwEncodingType As Long, ByVal hCryptProv As Long, ByVal dwFlags As Long, ByVal pvPara As Long) As Long
@@ -148,14 +151,13 @@ Private Declare Function CertFreeCertificateContext Lib "crypt32" (ByVal pCertCo
 Private Declare Function CertEnumCertificatesInStore Lib "crypt32" (ByVal hCertStore As Long, ByVal pPrevCertContext As Long) As Long
 Private Declare Function CertCompareCertificate Lib "crypt32" (ByVal dwCertEncodingType As Long, ByVal pCertId1 As Long, ByVal pCertId2 As Long) As Long
 Private Declare Function CertGetCertificateContextProperty Lib "crypt32" (ByVal pCertContext As Long, ByVal dwPropId As Long, pvData As Any, pcbData As Long) As Long
-Private Declare Function CryptStringToBinary Lib "crypt32" Alias "CryptStringToBinaryW" (ByVal pszString As Long, ByVal cchString As Long, ByVal dwFlags As Long, ByVal pbBinary As Long, pcbBinary As Long, Optional ByVal pdwSkip As Long, Optional ByVal pdwFlags As Long) As Long
 '--- advapi32
-Private Declare Function CryptAcquireContext Lib "advapi32" Alias "CryptAcquireContextW" (phProv As Long, ByVal pszContainer As Long, ByVal pszProvider As Long, ByVal dwProvType As Long, ByVal dwFlags As Long) As Long
+Private Declare Function CryptAcquireContext Lib "advapi32" Alias "CryptAcquireContextA" (phProv As Long, ByVal pszContainer As String, ByVal pszProvider As String, ByVal dwProvType As Long, ByVal dwFlags As Long) As Long
 Private Declare Function CryptReleaseContext Lib "advapi32" (ByVal hProv As Long, ByVal dwFlags As Long) As Long
+Private Declare Function CryptGenRandom Lib "advapi32" (ByVal hProv As Long, ByVal dwLen As Long, pbBuffer As Any) As Long
 Private Declare Function CryptImportKey Lib "advapi32" (ByVal hProv As Long, pbData As Any, ByVal dwDataLen As Long, ByVal hPubKey As Long, ByVal dwFlags As Long, phKey As Long) As Long
 Private Declare Function CryptDestroyKey Lib "advapi32" (ByVal hKey As Long) As Long
 Private Declare Function CryptGetDefaultProviderW Lib "advapi32" (ByVal dwProvType As Long, ByVal pdwReserved As Long, ByVal dwFlags As Long, pszProvName As Any, pcbProvName As Long) As Long
-Private Declare Function RtlGenRandom Lib "advapi32" Alias "SystemFunction036" (RandomBuffer As Any, ByVal RandomBufferLength As Long) As Long
 '--- ncrypt
 Private Declare Function NCryptOpenStorageProvider Lib "ncrypt" (phProvider As Long, ByVal pszProviderName As Long, ByVal dwFlags As Long) As Long
 Private Declare Function NCryptOpenKey Lib "ncrypt" (ByVal hProvider As Long, phKey As Long, ByVal pszKeyName As Long, ByVal dwLegacyKeySpec As Long, ByVal dwFlags As Long) As Long
@@ -645,7 +647,9 @@ RetryCredentials:
             End If
             uCred.dwFlags = uCred.dwFlags Or SCH_CRED_MANUAL_CRED_VALIDATION    ' Prevent Schannel from validating the received server certificate chain.
             uCred.dwFlags = uCred.dwFlags Or SCH_CRED_NO_DEFAULT_CREDS          ' Prevent Schannel from attempting to automatically supply a certificate chain for client authentication.
-            uCred.dwFlags = uCred.dwFlags Or SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT ' Force TLS certificate status request extension (commonly known as OCSP stapling) to be sent on Vista or later
+            If RealOsVersion >= ucsOsvVista Then
+                uCred.dwFlags = uCred.dwFlags Or SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT ' Force TLS certificate status request extension (commonly known as OCSP stapling) to be sent on Vista or later
+            End If
             If pvCollectionCount(cCerts) > 0 Then
                 pvTlsDeleteTempKey uCtx
                 sKeyName = vbNullString
@@ -685,11 +689,11 @@ RetryCredentials:
                             IIf((.LocalFeatures And ucsTlsSupportTls12) <> 0, SP_PROT_TLS1_2, 0) Or _
                             IIf((.LocalFeatures And ucsTlsSupportTls13) <> 0, SP_PROT_TLS1_3, 0))
                     End If
-                    hResult = AcquireCredentialsHandle(0, StrPtr(UNISP_NAME), IIf(.IsServer, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND), 0, uNewCred, 0, 0, .hTlsCredentials, 0)
+                    hResult = AcquireCredentialsHandle(vbNullString, UNISP_NAME, IIf(.IsServer, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND), 0, uNewCred, 0, 0, .hTlsCredentials, 0)
                 End If
             End If
             If hResult < 0 Then
-                hResult = AcquireCredentialsHandle(0, StrPtr(UNISP_NAME), IIf(.IsServer, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND), 0, uCred, 0, 0, .hTlsCredentials, 0)
+                hResult = AcquireCredentialsHandle(vbNullString, UNISP_NAME, IIf(.IsServer, SECPKG_CRED_INBOUND, SECPKG_CRED_OUTBOUND), 0, uCred, 0, 0, .hTlsCredentials, 0)
             End If
             If hResult < 0 Then
                 pvTlsDeleteTempKey uCtx
@@ -722,7 +726,7 @@ RetryCredentials:
                     sApiSource = "AcceptSecurityContext"
                 Else
             #End If
-                    hResult = InitializeSecurityContext(.hTlsCredentials, IIf(.hTlsContext <> 0, VarPtr(.hTlsContext), 0), StrPtr(.RemoteHostName), .ContextReq, 0, _
+                    hResult = InitializeSecurityContext(.hTlsCredentials, IIf(.hTlsContext <> 0, VarPtr(.hTlsContext), 0), IIf(LenB(.RemoteHostName) <> 0, .RemoteHostName, vbNullString), .ContextReq, 0, _
                         SECURITY_NATIVE_DREP, ByVal lPtr, 0, .hTlsContext, .OutDesc, lContextAttr, 0)
                     sApiSource = "InitializeSecurityContext"
             #If ImplTlsServer Then
@@ -1138,7 +1142,7 @@ Public Function TlsShutdown(uCtx As UcsTlsContext, baOutput() As Byte, lPos As L
                 sApiSource = "AcceptSecurityContext"
             Else
         #End If
-                hResult = InitializeSecurityContext(.hTlsCredentials, VarPtr(.hTlsContext), StrPtr(.RemoteHostName), .ContextReq, 0, _
+                hResult = InitializeSecurityContext(.hTlsCredentials, VarPtr(.hTlsContext), IIf(LenB(.RemoteHostName) <> 0, .RemoteHostName, vbNullString), .ContextReq, 0, _
                     SECURITY_NATIVE_DREP, ByVal 0, 0, .hTlsContext, .OutDesc, lContextAttr, 0)
                 sApiSource = "InitializeSecurityContext"
         #If ImplTlsServer Then
@@ -1455,7 +1459,7 @@ Private Sub pvTlsDeleteTempKey(uCtx As UcsTlsContext)
                     Call NCryptFreeObject(hNProv)
                 End If
             Else
-                Call CryptAcquireContext(0, StrPtr(.TempKeyName), 0, PROV_RSA_FULL, CRYPT_DELETEKEYSET)
+                Call CryptAcquireContext(0, .TempKeyName, vbNullString, PROV_RSA_FULL, CRYPT_DELETEKEYSET)
             End If
             .TempKeyName = vbNullString
             .TempKeyIsCng = False
@@ -1531,17 +1535,19 @@ Private Function pvTlsImportToCertStore(cCerts As Collection, cPrivKey As Collec
                 uProvInfo.pwszContainerName = StrPtr(sKeyName)
                 uProvInfo.dwProvType = PROV_RSA_FULL
                 uProvInfo.dwKeySpec = AT_KEYEXCHANGE
-                '--- note: XP requires pwszProvName populated
-                Call CryptGetDefaultProviderW(uProvInfo.dwProvType, 0, CRYPT_USER_DEFAULT, ByVal 0, lIdx)
-                sProvName = String$(lIdx, 0)
-                If CryptGetDefaultProviderW(uProvInfo.dwProvType, 0, CRYPT_USER_DEFAULT, ByVal StrPtr(sProvName), lIdx) = 0 Then
-                    hResult = Err.LastDllError
-                    sApiSource = "CryptGetDefaultProviderW"
-                    GoTo QH
+                '--- note: XP requires pwszProvName populated (CryptGetDefaultProviderW is Win2000+)
+                If RealOsVersion >= ucsOsvWin2000 Then
+                    Call CryptGetDefaultProviderW(uProvInfo.dwProvType, 0, CRYPT_USER_DEFAULT, ByVal 0, lIdx)
+                    sProvName = String$(lIdx, 0)
+                    If CryptGetDefaultProviderW(uProvInfo.dwProvType, 0, CRYPT_USER_DEFAULT, ByVal StrPtr(sProvName), lIdx) = 0 Then
+                        hResult = Err.LastDllError
+                        sApiSource = "CryptGetDefaultProviderW"
+                        GoTo QH
+                    End If
+                    uProvInfo.pwszProvName = StrPtr(sProvName)
                 End If
-                uProvInfo.pwszProvName = StrPtr(sProvName)
-                If CryptAcquireContext(hProv, uProvInfo.pwszContainerName, uProvInfo.pwszProvName, uProvInfo.dwProvType, uProvInfo.dwFlags) = 0 Then
-                    If CryptAcquireContext(hProv, uProvInfo.pwszContainerName, uProvInfo.pwszProvName, uProvInfo.dwProvType, uProvInfo.dwFlags Or CRYPT_NEWKEYSET) = 0 Then
+                If CryptAcquireContext(hProv, sKeyName, sProvName, uProvInfo.dwProvType, uProvInfo.dwFlags) = 0 Then
+                    If CryptAcquireContext(hProv, sKeyName, sProvName, uProvInfo.dwProvType, uProvInfo.dwFlags Or CRYPT_NEWKEYSET) = 0 Then
                         hResult = Err.LastDllError
                         sApiSource = "CryptAcquireContext"
                         GoTo QH
@@ -1914,14 +1920,20 @@ Private Function pvCollectionCount(oCol As Collection) As Long
 End Function
 
 Private Function pvGetRandomString(Optional Size As Long = 16, Optional Delimiter As String) As String
+    Dim hProv               As Long
     Dim baBuffer()          As Byte
     Dim aText()             As String
     Dim lIdx                As Long
     
-    ReDim baBuffer(0 To Size - 1) As Byte
-    If RtlGenRandom(baBuffer(0), Size) = 0 Then
-        ErrRaise vbObjectError, MODULE_NAME & ".pvGetRandomString", "RtlGenRandom failed"
+    If CryptAcquireContext(hProv, vbNullString, vbNullString, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT) = 0 Then
+        ErrRaise vbObjectError, MODULE_NAME & ".pvGetRandomString", "CryptAcquireContext failed"
     End If
+    ReDim baBuffer(0 To Size - 1) As Byte
+    If CryptGenRandom(hProv, Size, baBuffer(0)) = 0 Then
+        Call CryptReleaseContext(hProv, 0)
+        ErrRaise vbObjectError, MODULE_NAME & ".pvGetRandomString", "CryptGenRandom failed"
+    End If
+    Call CryptReleaseContext(hProv, 0)
     ReDim aText(0 To UBound(baBuffer)) As String
     For lIdx = 0 To UBound(baBuffer)
         aText(lIdx) = Right$("0" & Hex$(baBuffer(lIdx)), 2)
@@ -2005,32 +2017,47 @@ Private Function pvSetTrue(bValue As Boolean) As Boolean
 End Function
 
 Public Function FromBase64Array(sText As String) As Byte()
-    Const CRYPT_STRING_BASE64 As Long = 1
-    Dim lSize           As Long
+    Const FUNC_NAME     As String = "FromBase64Array"
+    Static Map(0 To &H3FF) As Long
+    Dim baInput()       As Byte
     Dim baOutput()      As Byte
+    Dim lIdx            As Long
+    Dim lChar           As Long
+    Dim lOutIdx         As Long
+    Dim lSize           As Long
     
-    On Error GoTo EH
-    lSize = Len(sText) + 1
-    ReDim baOutput(0 To lSize - 1) As Byte
-    If CryptStringToBinary(StrPtr(sText), Len(sText), CRYPT_STRING_BASE64, VarPtr(baOutput(0)), lSize) <> 0 Then
-        If lSize > 0 Then
-            ReDim Preserve baOutput(0 To lSize - 1) As Byte
-            FromBase64Array = baOutput
-        Else
-            FromBase64Array = vbNullString
-        End If
+    If Map(66) = 0 Then
+        baInput = StrConv("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", vbFromUnicode)
+        For lIdx = 0 To UBound(baInput)
+            lChar = baInput(lIdx)
+            Map(&H0 + lChar) = lIdx * (2 ^ 2)
+            Map(&H100 + lChar) = (lIdx And &H30) \ (2 ^ 4) Or (lIdx And &HF) * (2 ^ 12)
+            Map(&H200 + lChar) = (lIdx And &H3) * (2 ^ 22) Or (lIdx And &H3C) * (2 ^ 6)
+            Map(&H300 + lChar) = lIdx * (2 ^ 16)
+        Next
+    End If
+    baInput = StrConv(Replace(Replace(Replace(Replace(sText, vbCr, vbNullString), vbLf, vbNullString), " ", vbNullString), vbTab, vbNullString), vbFromUnicode)
+    lSize = ((UBound(baInput) + 1) \ 4) * 3
+    If lSize = 0 Then
+        FromBase64Array = vbNullString
         Exit Function
     End If
-EH:
-    With CreateObject("MSXML2.DOMDocument").createElement("dummy")
-        .DataType = "bin.base64"
-        .Text = sText
-        If IsArray(.NodeTypedValue) Then
-            FromBase64Array = .NodeTypedValue
-        Else
-            FromBase64Array = vbNullString
+    pvArrayAllocate baOutput, lSize, FUNC_NAME & ".baOutput"
+    For lIdx = 0 To UBound(baInput) - 3 Step 4
+        lChar = Map(baInput(lIdx + 0)) Or Map(&H100 + baInput(lIdx + 1)) Or Map(&H200 + baInput(lIdx + 2)) Or Map(&H300 + baInput(lIdx + 3))
+        Call CopyMemory(baOutput(lOutIdx), lChar, 3)
+        lOutIdx = lOutIdx + 3
+    Next
+    If UBound(baInput) >= 1 Then
+        If baInput(UBound(baInput)) = 61 Then
+            If baInput(UBound(baInput) - 1) = 61 Then
+                pvArrayReallocate baOutput, lSize - 2, FUNC_NAME & ".baOutput"
+            Else
+                pvArrayReallocate baOutput, lSize - 1, FUNC_NAME & ".baOutput"
+            End If
         End If
-    End With
+    End If
+    FromBase64Array = baOutput
 End Function
 
 Private Function UnsignedAdd(ByVal lUnsignedPtr As Long, ByVal lSignedOffset As Long) As Long
@@ -2064,11 +2091,20 @@ End Function
 
 Private Property Get RealOsVersion(Optional BuildNo As Long) As UcsOsVersionEnum
     Const KUSER_SHARED_DATA As Long = &H7FFE0000
-    Dim aBuffer(0 To 4) As Long
+    Const sizeof_OSVERSIONINFO As Long = 148
+    Dim aBuffer(0 To 69) As Long
     
-    Call CopyMemory(aBuffer(0), ByVal KUSER_SHARED_DATA + &H260, 20)
-    BuildNo = aBuffer(0)
-    RealOsVersion = aBuffer(3) * 100 + aBuffer(4)
+    If GetVersion() >= 0 Then
+        Call CopyMemory(aBuffer(0), ByVal KUSER_SHARED_DATA + &H260, 20)
+        BuildNo = aBuffer(0)
+        RealOsVersion = aBuffer(3) * 100 + aBuffer(4)
+    Else
+        aBuffer(0) = sizeof_OSVERSIONINFO          '--- [0] = dwOSVersionInfoSize
+        If GetVersionEx(aBuffer(0)) <> 0 Then
+            BuildNo = aBuffer(3) And &HFFFF&       '--- [3] = dwBuildNumber
+            RealOsVersion = aBuffer(1) * 100 + aBuffer(2)  '--- [1] = dwMajorVersion, [2] = dwMinorVersion
+        End If
+    End If
 End Property
 
 Private Function GetSystemMessage(ByVal lLastDllError As Long) As String
@@ -2077,7 +2113,7 @@ Private Function GetSystemMessage(ByVal lLastDllError As Long) As String
     Dim lSize               As Long
    
     GetSystemMessage = String$(2000, 0)
-    lSize = FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM Or FORMAT_MESSAGE_IGNORE_INSERTS, 0, lLastDllError, 0, StrPtr(GetSystemMessage), Len(GetSystemMessage), 0)
+    lSize = FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM Or FORMAT_MESSAGE_IGNORE_INSERTS, 0, lLastDllError, 0, GetSystemMessage, Len(GetSystemMessage), 0)
     GetSystemMessage = Left$(GetSystemMessage, lSize)
 End Function
 #End If ' Not ImplUseShared
