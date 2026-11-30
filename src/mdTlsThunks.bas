@@ -62,6 +62,7 @@ Private Const X509_ASN_ENCODING                         As Long = 1
 Private Const PKCS_7_ASN_ENCODING                       As Long = &H10000
 Private Const PKCS_RSA_PRIVATE_KEY                      As Long = 43
 Private Const PKCS_PRIVATE_KEY_INFO                     As Long = 44
+Private Const X509_ECC_SIGNATURE                        As Long = 47
 Private Const X509_PUBLIC_KEY_INFO                      As Long = 8
 Private Const X509_ECC_PRIVATE_KEY                      As Long = 82
 Private Const CRYPT_DECODE_NOCOPY_FLAG                  As Long = &H1
@@ -121,6 +122,7 @@ Private Declare Function CryptDecrypt Lib "advapi32" (ByVal hKey As Long, ByVal 
 '--- Crypt32
 Private Declare Function CryptImportPublicKeyInfo Lib "crypt32" (ByVal hCryptProv As Long, ByVal dwCertEncodingType As Long, pInfo As Any, phKey As Long) As Long
 Private Declare Function CryptDecodeObjectEx Lib "crypt32" (ByVal dwCertEncodingType As Long, ByVal lpszStructType As Any, pbEncoded As Any, ByVal cbEncoded As Long, ByVal dwFlags As Long, ByVal pDecodePara As Long, pvStructInfo As Any, pcbStructInfo As Long) As Long
+Private Declare Function CryptEncodeObjectEx Lib "crypt32" (ByVal dwCertEncodingType As Long, ByVal lpszStructType As Any, pvStructInfo As Any, ByVal dwFlags As Long, ByVal pEncodePara As Long, pvEncoded As Any, pcbEncoded As Long) As Long
 Private Declare Function CertCreateCertificateContext Lib "crypt32" (ByVal dwCertEncodingType As Long, pbCertEncoded As Any, ByVal cbCertEncoded As Long) As Long
 Private Declare Function CertFreeCertificateContext Lib "crypt32" (ByVal pCertContext As Long) As Long
 '--- NCrypt
@@ -149,6 +151,11 @@ End Type
 Private Type CERT_PUBLIC_KEY_INFO
     Algorithm           As CRYPT_ALGORITHM_IDENTIFIER
     PublicKey           As CRYPT_BIT_BLOB
+End Type
+
+Private Type CERT_ECC_SIGNATURE
+    r                   As CRYPT_DATA_BLOB
+    s                   As CRYPT_DATA_BLOB
 End Type
 
 Private Type CRYPT_ECC_PRIVATE_KEY_INFO
@@ -324,8 +331,6 @@ Private Const LNG_AES256_KEYSZ                          As Long = 32
 Private Const LNG_AESGCM_IVSZ                           As Long = 12
 Private Const LNG_AESGCM_TAGSZ                          As Long = 16
 Private Const LNG_AESCBC_IVSZ                           As Long = 16
-Private Const LNG_ANS1_TYPE_SEQUENCE                    As Long = &H30
-Private Const LNG_ANS1_TYPE_INTEGER                     As Long = &H2
 Private Const LNG_HMAC_INNER_PAD                        As Long = &H36
 Private Const LNG_HMAC_OUTER_PAD                        As Long = &H5C
 '--- errors
@@ -6583,151 +6588,83 @@ Private Function pvAsn1EncodePkcs1Signature(baHash() As Byte, baRetVal() As Byte
 QH:
 End Function
 
-Private Function pvAsn1ReadDerLength(baData() As Byte, lPos As Long, ByVal lEnd As Long, lLen As Long) As Boolean
-    Dim lFirst          As Long
-    Dim lNumBytes       As Long
-    Dim lIdx            As Long
-    
-    If lPos >= lEnd Then
-        Exit Function
-    End If
-    lFirst = baData(lPos)
-    lPos = lPos + 1
-    If lFirst < &H80 Then
-        lLen = lFirst
-    ElseIf lFirst = &H80 Or lFirst > &H82 Then
-        '--- reject indefinite length and lengths > 2 bytes
-        Exit Function
-    Else
-        lNumBytes = lFirst - &H80
-        If lPos + lNumBytes > lEnd Then
-            Exit Function
-        End If
-        '--- DER requires minimal encoding: first length byte must be non-zero
-        If baData(lPos) = 0 Then
-            Exit Function
-        End If
-        lLen = 0
-        For lIdx = 1 To lNumBytes
-            lLen = lLen * &H100& + baData(lPos)
-            lPos = lPos + 1
-        Next
-        If lLen < &H80 Then
-            Exit Function
-        End If
-    End If
-    If lPos + lLen > lEnd Then
-        Exit Function
-    End If
-    pvAsn1ReadDerLength = True
-End Function
-
 Private Function pvAsn1DecodeEcdsaSignature(baRetVal() As Byte, baDerSig() As Byte, ByVal lCurveSize As Long) As Boolean
     Const FUNC_NAME     As String = "Asn1DecodeEcdsaSignature"
     Dim lTotalSize      As Long
-    Dim lPos            As Long
-    Dim lSeqLen         As Long
-    Dim lIntLen         As Long
-    Dim lPart           As Long
+    Dim lPtr            As Long
+    Dim uSig            As CERT_ECC_SIGNATURE
+    Dim baTemp()        As Byte
+    Dim lSize           As Long
     
-    '--- ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
     lTotalSize = pvArraySize(baDerSig)
-    If lCurveSize <= 0 Or lTotalSize < 6 Then
+    If lCurveSize <= 0 Or lTotalSize = 0 Then
         GoTo QH
     End If
-    If baDerSig(0) <> LNG_ANS1_TYPE_SEQUENCE Then
+    If CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ECC_SIGNATURE, baDerSig(0), lTotalSize, CRYPT_DECODE_ALLOC_FLAG, 0, lPtr, 0) = 0 Then
         GoTo QH
     End If
-    lPos = 1
-    If Not pvAsn1ReadDerLength(baDerSig, lPos, lTotalSize, lSeqLen) Then
+    Call CopyMemory(uSig, ByVal lPtr, LenB(uSig))
+    If uSig.r.cbData <= 0 Or uSig.r.cbData > lCurveSize Or uSig.s.cbData <= 0 Or uSig.s.cbData > lCurveSize Then
         GoTo QH
     End If
-    If lPos + lSeqLen <> lTotalSize Then
+    '--- enforce canonical DER via re-encode round-trip
+    lSize = lTotalSize
+    pvArrayAllocate baTemp, lSize, FUNC_NAME & ".baTemp"
+    If CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ECC_SIGNATURE, uSig, 0, 0, baTemp(0), lSize) = 0 Then
+        GoTo QH
+    End If
+    If lSize <> lTotalSize Then
+        GoTo QH
+    End If
+    If Not pvArrayEqual(baTemp, baDerSig) Then
         GoTo QH
     End If
     pvArrayAllocate baRetVal, 2 * lCurveSize, FUNC_NAME & ".baRetVal"
-    For lPart = 0 To 1
-        If lPos >= lTotalSize Then
-            GoTo QH
-        End If
-        If baDerSig(lPos) <> LNG_ANS1_TYPE_INTEGER Then
-            GoTo QH
-        End If
-        lPos = lPos + 1
-        If Not pvAsn1ReadDerLength(baDerSig, lPos, lTotalSize, lIntLen) Then
-            GoTo QH
-        End If
-        If lIntLen < 1 Then
-            GoTo QH
-        End If
-        '--- reject negative DER INTEGERs
-        If (baDerSig(lPos) And &H80) <> 0 Then
-            GoTo QH
-        End If
-        '--- strip at most one canonical DER positive sign byte
-        If baDerSig(lPos) = 0 Then
-            If lIntLen = 1 Then
-                '--- reject zero r or s
-                GoTo QH
-            ElseIf (baDerSig(lPos + 1) And &H80) = 0 Then
-                '--- reject non-minimal leading zero byte
-                GoTo QH
-            End If
-            lPos = lPos + 1
-            lIntLen = lIntLen - 1
-        End If
-        If lIntLen > lCurveSize Then
-            GoTo QH
-        End If
-        Call CopyMemory(baRetVal(lPart * lCurveSize + lCurveSize - lIntLen), baDerSig(lPos), lIntLen)
-        lPos = lPos + lIntLen
-    Next
-    If lPos <> lTotalSize Then
+    Call CopyMemory(baRetVal(0), ByVal uSig.s.pbData, uSig.s.cbData)
+    Call CopyMemory(baRetVal(lCurveSize), ByVal uSig.r.pbData, uSig.r.cbData)
+    If pvArrayAccumulateOr(baRetVal, 0, lCurveSize) = 0 Or pvArrayAccumulateOr(baRetVal, lCurveSize, 2 * lCurveSize) = 0 Then
         GoTo QH
     End If
+    pvArrayReverse baRetVal
     '--- success
     pvAsn1DecodeEcdsaSignature = True
 QH:
+    If lPtr <> 0 Then
+        Call LocalFree(lPtr)
+    End If
     If Not pvAsn1DecodeEcdsaSignature Then
         Erase baRetVal
     End If
 End Function
 
 Private Function pvAsn1EncodeEcdsaSignature(baRetVal() As Byte, baPlainSig() As Byte, ByVal lPartSize As Long) As Boolean
-    Dim uOutput         As UcsBuffer
-    Dim lStart          As Long
+    Const FUNC_NAME     As String = "Asn1EncodeEcdsaSignature"
+    Dim baTemp()        As Byte
+    Dim uSig            As CERT_ECC_SIGNATURE
+    Dim lSize           As Long
     
-    pvBufferWriteLong uOutput, LNG_ANS1_TYPE_SEQUENCE
-    pvBufferWriteBlockStart uOutput
-        pvBufferWriteLong uOutput, LNG_ANS1_TYPE_INTEGER
-        pvBufferWriteBlockStart uOutput
-            For lStart = 0 To lPartSize - 1
-                If baPlainSig(lStart) <> 0 Then
-                    Exit For
-                End If
-            Next
-            If (baPlainSig(lStart) And &H80) <> 0 Then
-                pvBufferWriteLong uOutput, 0
-            End If
-            pvBufferWriteBlob uOutput, VarPtr(baPlainSig(lStart)), lPartSize - lStart
-        pvBufferWriteBlockEnd uOutput
-        pvBufferWriteLong uOutput, LNG_ANS1_TYPE_INTEGER
-        pvBufferWriteBlockStart uOutput
-            For lStart = 0 To lPartSize - 1
-                If baPlainSig(lPartSize + lStart) <> 0 Then
-                    Exit For
-                End If
-            Next
-            If (baPlainSig(lPartSize + lStart) And &H80) <> 0 Then
-                pvBufferWriteLong uOutput, 0
-            End If
-            pvBufferWriteBlob uOutput, VarPtr(baPlainSig(lPartSize + lStart)), lPartSize - lStart
-        pvBufferWriteBlockEnd uOutput
-    pvBufferWriteBlockEnd uOutput
-    pvBufferWriteEOF uOutput
+    If lPartSize <= 0 Or pvArraySize(baPlainSig) <> 2 * lPartSize Then
+        GoTo QH
+    End If
+    baTemp = baPlainSig
+    pvArrayReverse baTemp
+    uSig.r.cbData = lPartSize
+    uSig.r.pbData = VarPtr(baTemp(lPartSize))
+    uSig.s.cbData = lPartSize
+    uSig.s.pbData = VarPtr(baTemp(0))
+    If CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ECC_SIGNATURE, uSig, 0, 0, ByVal 0, lSize) = 0 Then
+        GoTo QH
+    End If
+    pvArrayAllocate baRetVal, lSize, FUNC_NAME & ".baRetVal"
+    If CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ECC_SIGNATURE, uSig, 0, 0, baRetVal(0), lSize) = 0 Then
+        GoTo QH
+    End If
     '--- success
     pvAsn1EncodeEcdsaSignature = True
-    baRetVal = uOutput.Data
+QH:
+    If Not pvAsn1EncodeEcdsaSignature Then
+        Erase baRetVal
+    End If
 End Function
 
 Private Function pvCryptoInit() As Boolean
