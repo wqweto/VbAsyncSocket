@@ -216,6 +216,9 @@ Private Declare Function CryptMsgClose Lib "crypt32" (ByVal hCryptMsg As Long) A
 '--- cryptdlg
 Private Declare Function CertSelectCertificate Lib "cryptdlg" Alias "CertSelectCertificateA" (pCertSelectInfo As Any) As Long
 '--- NCrypt
+Private Declare Function NCryptOpenStorageProvider Lib "ncrypt" (phProvider As Long, ByVal pszProviderName As Long, ByVal dwFlags As Long) As Long
+Private Declare Function NCryptOpenKey Lib "ncrypt" (ByVal hProvider As Long, phKey As Long, ByVal pszKeyName As Long, ByVal dwLegacyKeySpec As Long, ByVal dwFlags As Long) As Long
+Private Declare Function NCryptDeleteKey Lib "ncrypt" (ByVal hKey As Long, ByVal dwFlags As Long) As Long
 Private Declare Function NCryptFreeObject Lib "ncrypt" (ByVal hKey As Long) As Long
 Private Declare Function NCryptGetProperty Lib "ncrypt" (ByVal hObject As Long, ByVal pszProperty As Long, pbOutput As Any, ByVal cbOutput As Long, pcbResult As Long, ByVal dwFlags As Long) As Long
 '--- BCrypt
@@ -474,6 +477,7 @@ Private m_sRemoteHostName       As String
 Private m_eLocalFeatures        As UcsTlsLocalFeaturesEnum
 Private m_uCtx                  As UcsTlsContext
 Private m_oValidatedCerts       As Collection
+Private m_cTempNKeys            As Collection
 Private m_hRootStore            As Long
 Private m_oRootCa               As cTlsSocket
 Private m_sAlpnProtocols        As String
@@ -486,6 +490,7 @@ Private m_baSendBuffer()        As Byte
 Private m_lSendPos              As Long
 Private m_lCallbackPtr          As Long
 Private m_eRaisedEvent          As UcsAsyncSocketEventMaskEnum
+Private m_lGeneration           As Long
 Private m_lLastErrNumber        As Long
 Private m_sLastErrSource        As String
 Private m_sLastError            As String
@@ -1125,6 +1130,7 @@ End Function
 
 Public Sub Close_()
     pvSetLastError
+    m_lGeneration = m_lGeneration + 1
     If m_bUseTls Then
         If TlsIsReady(m_uCtx) And Not TlsIsShutdown(m_uCtx) Then
             pvHandleShutdown
@@ -1136,7 +1142,10 @@ Public Sub Close_()
 End Sub
 
 Public Sub PostEvent(ByVal EventMask As UcsAsyncSocketEventMaskEnum, Optional ByVal Immediate As Boolean)
+    Dim lPrevGen        As Long
+    
     If Immediate Then
+        lPrevGen = m_lGeneration
         Select Case EventMask
         Case ucsSfdRead
             pvFireOnReceive
@@ -1148,19 +1157,23 @@ Public Sub PostEvent(ByVal EventMask As UcsAsyncSocketEventMaskEnum, Optional By
             pvFireOnAccept
         Case ucsSfdClose
             pvFireOnClose
-            TlsTerminate m_uCtx
-        End Select
-        pvFireAfterNotify EventMask
-        If EventMask = ucsSfdRead And AvailableBytes = 0 And Not m_oSocket.IsClosed Then
-            If m_oSocket.AvailableBytes > 0 Then
-                If m_bUseTls Then
-                    pvHandleReceive
-                Else
-                    m_oSocket.PostEvent ucsSfdRead
-                End If
+            If m_lGeneration = lPrevGen Then
+                TlsTerminate m_uCtx
             End If
-            If AvailableBytes = 0 And Not m_oSocket.IsClosed Then
-                m_oSocket.Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
+        End Select
+        If m_lGeneration = lPrevGen Then
+            pvFireAfterNotify EventMask
+            If EventMask = ucsSfdRead And AvailableBytes = 0 And Not m_oSocket.IsClosed And m_lGeneration = lPrevGen Then
+                If m_oSocket.AvailableBytes > 0 Then
+                    If m_bUseTls Then
+                        pvHandleReceive
+                    Else
+                        m_oSocket.PostEvent ucsSfdRead
+                    End If
+                End If
+                If AvailableBytes = 0 And Not m_oSocket.IsClosed And m_lGeneration = lPrevGen Then
+                    m_oSocket.Receive 0, 0, Flags:=MSG_PEEK '--- enable FD_READ notification
+                End If
             End If
         End If
     Else
@@ -1176,6 +1189,7 @@ Public Function Create( _
             Optional ByVal EventMask As UcsAsyncSocketEventMaskEnum = ucsSfdAll, _
             Optional SocketAddress As String) As Boolean
     pvSetLastError
+    m_lGeneration = m_lGeneration + 1
     If m_bUseTls Then
         If IsClosed And Not m_oSocket.IsClosed Then
             m_oSocket.Close_
@@ -1545,6 +1559,7 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
     Dim bResult         As Boolean
     Dim lPrevSize       As Long
     Dim bTlsClosed      As Boolean
+    Dim lPrevGen        As Long
     
     On Error GoTo EH
     bResult = True
@@ -1609,20 +1624,25 @@ Private Function pvHandleReceive(Optional ByVal Flush As Boolean) As Boolean
         End If
     Loop While Flush And pvArraySize(baRecv) > 0
     bTlsClosed = TlsIsClosed(m_uCtx)
+    lPrevGen = m_lGeneration
     If m_lRecvPos > lPrevSize Then
         If pvFireBeforeNotify(ucsSfdRead) Then
             pvFireOnReceive
-            pvFireAfterNotify ucsSfdRead
+            If m_lGeneration = lPrevGen Then
+                pvFireAfterNotify ucsSfdRead
+            End If
         End If
     End If
     If Not bResult Then
         pvFireOnError LastError.Number, ucsSfdRead
         GoTo QH
     End If
-    If Not Flush And bTlsClosed And Not m_oSocket.IsClosed Then
+    If Not Flush And bTlsClosed And Not m_oSocket.IsClosed And m_lGeneration = lPrevGen Then
         If pvFireBeforeNotify(ucsSfdClose) Then
             pvFireOnClose
-            pvFireAfterNotify ucsSfdClose
+            If m_lGeneration = lPrevGen Then
+                pvFireAfterNotify ucsSfdClose
+            End If
         End If
     End If
     '--- success
@@ -1765,6 +1785,7 @@ EH:
 End Function
 
 Private Sub pvTerminateContext()
+    m_lGeneration = m_lGeneration + 1
     TlsTerminate m_uCtx
     Set m_oValidatedCerts = Nothing
     Erase m_baRecvBuffer
@@ -2092,16 +2113,22 @@ End Sub
 
 Private Sub m_oAsyncSocket_OnClose()
     Const FUNC_NAME     As String = "m_oAsyncSocket_OnClose"
+    Dim lPrevGen        As Long
     
     On Error GoTo EH
     If m_bUseTls Then
+        lPrevGen = m_lGeneration
         If Not pvHandleReceive(Flush:=True) Then
             '--- do nothing
         End If
-        If pvFireBeforeNotify(ucsSfdClose) Then
-            pvFireOnClose
-            TlsTerminate m_uCtx
-            pvFireAfterNotify ucsSfdClose
+        If m_lGeneration = lPrevGen Then
+            If pvFireBeforeNotify(ucsSfdClose) Then
+                pvFireOnClose
+                If m_lGeneration = lPrevGen Then
+                    TlsTerminate m_uCtx
+                    pvFireAfterNotify ucsSfdClose
+                End If
+            End If
         End If
     Else
         pvFireOnClose
@@ -2159,6 +2186,7 @@ End Sub
 
 Private Sub Class_Terminate()
     pvTerminateContext
+    pvPkiDeleteTempKeys
     Set m_oSocket = Nothing
     Set m_oAsyncSocket = Nothing
     If m_hRootStore <> 0 Then
@@ -2586,6 +2614,7 @@ Private Function pvPkiPkcs12ImportCertificates(sPfxFile As String, sPassword As 
     uBlob.cbData = UBound(baPfx) + 1
     uBlob.pbData = VarPtr(baPfx(0))
     dwFlags = CRYPT_EXPORTABLE Or IIf(OsVersion <= ucsOsvXp, 0, PKCS12_NO_PERSIST_KEY)
+RetryPersist:
     hPfxStore = PFXImportCertStore(uBlob, StrPtr(sPassword), dwFlags)
     If hPfxStore = 0 And Err.LastDllError <> NTE_BAD_ALGID Then
         hPfxStore = PFXImportCertStore(uBlob, 0, dwFlags)
@@ -2605,6 +2634,14 @@ Private Function pvPkiPkcs12ImportCertificates(sPfxFile As String, sPassword As 
             pvPkiPkcs12ImportCertificates = True
         End If
     Loop
+    If Not pvPkiPkcs12ImportCertificates And (dwFlags And PKCS12_NO_PERSIST_KEY) <> 0 Then
+        Call CertCloseStore(hPfxStore, 0)
+        hPfxStore = 0
+        Set cCerts = Nothing
+        Set cPrivKey = Nothing
+        dwFlags = dwFlags And Not PKCS12_NO_PERSIST_KEY
+        GoTo RetryPersist
+    End If
 QH:
     On Error GoTo 0
     If hPfxStore <> 0 Then
@@ -3382,6 +3419,8 @@ Private Function pvPkiExportPrivateKey(ByVal pCertContext As Long, ByVal bDelete
     Dim lKeySpec        As Long
     Dim lFree           As Long
     Dim hNProv          As Long
+    Dim sKeyName        As String
+    Dim sProvName       As String
     Dim lSize           As Long
     Dim baInfo()        As Byte
     Dim uProvInfo       As CRYPT_KEY_PROV_INFO
@@ -3404,10 +3443,21 @@ Private Function pvPkiExportPrivateKey(ByVal pCertContext As Long, ByVal bDelete
     End If
     Set cPrivKey = New Collection
     If lKeySpec < 0 Then
-        cPrivKey.Add pvNCryptGetStringProperty(hProv, "Name")
+        sKeyName = pvNCryptGetStringProperty(hProv, "Name")
+        If LenB(sKeyName) = 0 Then
+            GoTo QH
+        End If
         hResult = NCryptGetProperty(hProv, StrPtr("Provider Handle"), hNProv, LenB(hNProv), 0, 0)
         Debug.Assert Not hResult < 0
-        cPrivKey.Add pvNCryptGetStringProperty(hNProv, "Name")
+        sProvName = pvNCryptGetStringProperty(hNProv, "Name")
+        cPrivKey.Add sKeyName
+        cPrivKey.Add sProvName
+        If bDeleteKeyset Then
+            If m_cTempNKeys Is Nothing Then
+                Set m_cTempNKeys = New Collection
+            End If
+            m_cTempNKeys.Add Array(sKeyName, sProvName)
+        End If
    Else
         If CertGetCertificateContextProperty(pCertContext, CERT_KEY_PROV_INFO_PROP_ID, ByVal 0, lSize) = 0 Then
             '--- assume there is an ephemeral key in CERT_KEY_PROV_HANDLE_PROP_ID context property
@@ -3601,6 +3651,27 @@ EH:
     PrintError FUNC_NAME
     Resume QH
 End Function
+
+Private Sub pvPkiDeleteTempKeys()
+    Dim vElem           As Variant
+    Dim hNProv          As Long
+    Dim hNKey           As Long
+    
+    If m_cTempNKeys Is Nothing Then
+        Exit Sub
+    End If
+    For Each vElem In m_cTempNKeys
+        If NCryptOpenStorageProvider(hNProv, StrPtr(CStr(vElem(1))), 0) >= 0 Then
+            If NCryptOpenKey(hNProv, hNKey, StrPtr(CStr(vElem(0))), 0, 0) >= 0 Then
+                If NCryptDeleteKey(hNKey, 0) < 0 Then
+                    Call NCryptFreeObject(hNKey)
+                End If
+            End If
+            Call NCryptFreeObject(hNProv)
+        End If
+    Next
+    Set m_cTempNKeys = Nothing
+End Sub
 
 Private Function pvPkiIssuerToCertRdn(vIssuer As Variant, uOutput As CERT_RDN, lOutputPtr As Long) As Boolean
     Const FUNC_NAME     As String = "pvPkiIssuerToCertRdn"

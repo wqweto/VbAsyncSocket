@@ -498,13 +498,18 @@ EH:
     PrintError FUNC_NAME
 End Function
 
-Private Function pvSendComplete(baBuffer() As Byte) As Boolean
+Private Function pvSendComplete(baBuffer() As Byte, Optional ByVal Flush As Boolean) As Boolean
     Const FUNC_NAME     As String = "pvSendComplete"
     Const STR_DELIM     As String = vbCrLf & vbCrLf
+    Const sizeof_DELIM  As Long = 4
     Dim sHeaders        As String
     Dim lPos            As Long
+    Dim lPosByte        As Long
+    Dim lBodyLen        As Long
     Dim lPrevLen        As Long
     Dim vSplit          As Variant
+    Dim vElem           As Variant
+    Dim dblContentLen   As Double
     
     On Error GoTo EH
     If UBound(baBuffer) >= 0 Then
@@ -512,17 +517,32 @@ Private Function pvSendComplete(baBuffer() As Byte) As Boolean
         ReDim Preserve m_baFileBuffer(0 To lPrevLen + UBound(baBuffer)) As Byte
         Call CopyMemory(m_baFileBuffer(lPrevLen), baBuffer(0), UBound(baBuffer) + 1)
     End If
-    sHeaders = m_oSocket.FromTextArray(m_baFileBuffer, ucsScpAcp)
-    lPos = InStr(sHeaders, STR_DELIM)
-    If lPos > 0 Then
-        m_baFileBuffer = vbNullString
+    lPosByte = InStrB(1, m_baFileBuffer, StrConv(STR_DELIM, vbFromUnicode))
+    If lPosByte > 0 Then
+        sHeaders = m_oSocket.FromTextArray(m_baFileBuffer, ucsScpAcp)
+        lPos = InStr(sHeaders, STR_DELIM)
         vSplit = Split(Left$(sHeaders, lPos - 1), vbCrLf)
         If UBound(vSplit) < 0 Then
+            m_baFileBuffer = vbNullString
             pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME, Replace(ERR_INVALID_RESPONSE, "%1", vbNullString)
             GoTo QH
         End If
         Select Case CLng(Val(Mid$(vSplit(0), 10, 3)))
         Case 200 To 299, 300 To 399
+            dblContentLen = -1
+            For Each vElem In vSplit
+                If Left$(LCase$(vElem), Len(HDR_CONTENT_LENGTH)) = HDR_CONTENT_LENGTH Then
+                    dblContentLen = Val(Mid$(vElem, Len(HDR_CONTENT_LENGTH) + 1))
+                End If
+            Next
+            lBodyLen = UBound(m_baFileBuffer) + 1 - (lPosByte - 1 + sizeof_DELIM)
+            If Not Flush Then
+                If dblContentLen < 0 Or lBodyLen < dblContentLen Then
+                    pvSendComplete = True
+                    GoTo QH
+                End If
+            End If
+            m_baFileBuffer = vbNullString
             m_sBody = Mid$(sHeaders, lPos + Len(STR_DELIM))
             m_eState = ucsIdle
             RaiseEvent UploadComplete(m_sLocalFileName)
@@ -530,6 +550,7 @@ Private Function pvSendComplete(baBuffer() As Byte) As Boolean
                 Call CallbackWeakRef.UploadComplete(Me, m_sLocalFileName)
             End If
         Case Else
+            m_baFileBuffer = vbNullString
             pvSetError vbObjectError, MODULE_NAME & "." & FUNC_NAME, Replace(ERR_INVALID_RESPONSE, "%1", Mid$(vSplit(0), 10))
             GoTo QH
         End Select
@@ -783,7 +804,9 @@ Private Sub m_oSocket_OnReceive()
     On Error GoTo EH
     If m_eState = ucsWaitRecvHeaders Then
         If Not m_oSocket.ReceiveArray(baBuffer) Then
-            pvSetError m_oSocket.LastError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "m_oSocket.ReceiveArray"
+            If m_oSocket.LastError <> 0 Then
+                pvSetError m_oSocket.LastError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "m_oSocket.ReceiveArray"
+            End If
             GoTo QH
         End If
         If UBound(baBuffer) < 0 Then
@@ -795,7 +818,7 @@ Private Sub m_oSocket_OnReceive()
     End If
     If m_eState = ucsWaitRecvBody Then
         If Not m_oSocket.ReceiveArray(baBuffer) Then
-            If m_dblBytesProgress < m_dblContentLength Then
+            If m_dblBytesProgress < m_dblContentLength And m_oSocket.LastError <> 0 Then
                 pvSetError m_oSocket.LastError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "m_oSocket.ReceiveArray"
             End If
             GoTo QH
@@ -809,7 +832,9 @@ Private Sub m_oSocket_OnReceive()
     End If
     If m_eState >= ucsWaitSendBody Then
         If Not m_oSocket.ReceiveArray(baBuffer) Then
-            pvSetError m_oSocket.LastError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "m_oSocket.ReceiveArray"
+            If m_oSocket.LastError <> 0 Then
+                pvSetError m_oSocket.LastError, MODULE_NAME & "." & FUNC_NAME & vbCrLf & "m_oSocket.ReceiveArray"
+            End If
             GoTo QH
         End If
         If UBound(baBuffer) < 0 Then
@@ -830,7 +855,13 @@ Private Sub m_oSocket_OnSend()
     
     On Error GoTo EH
     If m_eState = ucsWaitBoundary Then
-        m_oSocket.ShutDown
+        #If ImplUseTls Then
+            If Not m_oSocket.UseTls Then
+                m_oSocket.ShutDown
+            End If
+        #Else
+            m_oSocket.ShutDown
+        #End If
     End If
     If m_eState = ucsWaitSendBody Then
         If Not pvSendBody() Then
@@ -860,6 +891,12 @@ Private Sub m_oSocket_OnClose()
             Exit Do
         End If
     Loop
+    If m_eState = ucsWaitBoundary And UBound(m_baFileBuffer) >= 0 Then
+        baBuffer = vbNullString
+        If Not pvSendComplete(baBuffer, Flush:=True) Then
+            Exit Sub
+        End If
+    End If
     If m_eState = ucsWaitRecvBody Then
         Do
             dblBytes = m_dblBytesProgress

@@ -113,6 +113,7 @@ Attribute TimerProc.VB_MemberFlags = "40"
     Dim eEvent          As UcsAsyncSocketEventMaskEnum
     Dim lBytes          As Long
     Dim lDelay          As Long
+    Dim hSocket         As Long
     
     On Error GoTo EH
     Set m_pTimer = Nothing
@@ -122,6 +123,10 @@ Attribute TimerProc.VB_MemberFlags = "40"
         eEvent = cPending.Item(1)
         cPending.Remove 1
         If Not m_oSocket Is Nothing Then
+            If m_oSocket.SocketHandle = -1 Then
+                m_lQueuedReadBytes = 0
+                Exit Do
+            End If
             If m_cEvents.Count > 0 Or Not m_pTimer Is Nothing Then
                 m_cEvents.Add eEvent
             Else
@@ -139,7 +144,14 @@ Attribute TimerProc.VB_MemberFlags = "40"
                     End If
                     m_lQueuedReadBytes = 0
                 End If
+                hSocket = m_oSocket.SocketHandle
                 m_oSocket.PostEvent eEvent, Immediate:=True
+                If m_oSocket Is Nothing Then
+                    Exit Do
+                ElseIf m_oSocket.SocketHandle = -1 Or m_oSocket.SocketHandle <> hSocket Then
+                    m_lQueuedReadBytes = 0
+                    Exit Do
+                End If
             End If
         End If
 NextEvent:
@@ -310,6 +322,13 @@ Private Sub m_oSocket_BeforeNotify(ByVal EventMask As UcsAsyncSocketEventMaskEnu
     
     On Error GoTo EH
     Select Case EventMask
+    Case ucsSfdConnect
+        If m_cEvents.Count > 0 Then
+            Set m_cEvents = New Collection
+        End If
+        Set m_pTimer = Nothing
+        m_lQueuedReadBytes = 0
+        Exit Sub
     Case ucsSfdRead, ucsSfdClose
         lBytes = m_oSocket.AvailableBytes
         If m_lQueuedReadBytes > 0 Then

@@ -830,9 +830,9 @@ Public Function TlsReceive(uCtx As UcsTlsContext, baInput() As Byte, ByVal lSize
                     pvArraySwap .DecrBuffer.Data, .DecrBuffer.Size, baPlainText, lPos
                 Else
                     lPos = pvArrayWriteBlob(baPlainText, lPos, VarPtr(.DecrBuffer.Data(0)), .DecrBuffer.Size)
-                    Call pvArrayWriteEOF(baPlainText, lPos)
                     .DecrBuffer.Size = 0
                 End If
+                Call pvArrayWriteEOF(baPlainText, lPos)
             End If
             '--- success
             TlsReceive = True
@@ -4006,7 +4006,16 @@ Private Function pvTlsMatchSignatureScheme(uCtx As UcsTlsContext, ByVal lSignatu
     Case TLS_SIGNATURE_ECDSA_SECP256R1_SHA256, TLS_SIGNATURE_ECDSA_SECP384R1_SHA384, TLS_SIGNATURE_ECDSA_SECP521R1_SHA512
         If uKeyInfo.hProv = 0 Then
             If uKeyInfo.AlgoObjId = szOID_ECC_PUBLIC_KEY Then
-                pvTlsMatchSignatureScheme = True
+                Select Case uKeyInfo.BitLen
+                Case 256
+                    pvTlsMatchSignatureScheme = (lSignatureScheme = TLS_SIGNATURE_ECDSA_SECP256R1_SHA256)
+                Case 384
+                    pvTlsMatchSignatureScheme = (lSignatureScheme = TLS_SIGNATURE_ECDSA_SECP384R1_SHA384)
+                Case 521
+                    pvTlsMatchSignatureScheme = (lSignatureScheme = TLS_SIGNATURE_ECDSA_SECP521R1_SHA512)
+                Case 0
+                    pvTlsMatchSignatureScheme = True
+                End Select
             ElseIf uKeyInfo.AlgoObjId = szOID_ECC_CURVE_P256 And lSignatureScheme = TLS_SIGNATURE_ECDSA_SECP256R1_SHA256 Then
                 pvTlsMatchSignatureScheme = pvCryptoIsSupported(ucsTlsAlgoExchSecp256r1)
             ElseIf uKeyInfo.AlgoObjId = szOID_ECC_CURVE_P384 And lSignatureScheme = TLS_SIGNATURE_ECDSA_SECP384R1_SHA384 Then
@@ -6524,6 +6533,15 @@ Private Function pvAsn1DecodeCertificate(baCert() As Byte, uRetVal As UcsKeyInfo
         Debug.Assert UBound(baBuffer) - 20 >= UBound(uRetVal.Modulus)
         Call CopyMemory(uRetVal.Modulus(0), baBuffer(20), UBound(uRetVal.Modulus) + 1)          '--- 20 = sizeof(PUBLICKEYSTRUC) + sizeof(RSAPUBKEY)
         pvArrayReverse uRetVal.Modulus
+    ElseIf uRetVal.AlgoObjId = szOID_ECC_PUBLIC_KEY Then
+        Select Case uPublicKeyInfo.PublicKey.cbData
+        Case 1 + LNG_SECP256R1_KEYSZ, 1 + 2 * LNG_SECP256R1_KEYSZ
+            uRetVal.BitLen = 256
+        Case 1 + LNG_SECP384R1_KEYSZ, 1 + 2 * LNG_SECP384R1_KEYSZ
+            uRetVal.BitLen = 384
+        Case 1 + 66, 1 + 2 * 66
+            uRetVal.BitLen = 521
+        End Select
     End If
     '--- success
     pvAsn1DecodeCertificate = True

@@ -1767,6 +1767,14 @@ Public Function SyncWaitForEvent( _
                             Exit Do
                         End If
                         If (uMsg.lParam And ucsSfdClose) <> 0 Then
+                            If (EventMask And ucsSfdRead) <> 0 Then
+                                If AvailableBytes > 0 Then
+                                    '--- success
+                                    m_lLastError = 0
+                                    SyncWaitForEvent = True
+                                    Exit Do
+                                End If
+                            End If
                             m_lLastError = WSAENOTCONN
                             Exit Do
                         End If
